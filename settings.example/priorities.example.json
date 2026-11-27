@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "userActions": [
+    {
+      "project": "가계부",
+      "action": "11월 카드 내역을 내려받아 가계부 폴더에 넣기",
+      "reason": "월말 정리를 하려면 이번 달 내역이 있어야 합니다.",
+      "status": "next"
+    },
+    {
+      "project": "블로그",
+      "action": "새 글의 제목 두 안 가운데 하나 고르기",
+      "reason": "제목이 정해져야 에이전트가 본문을 다듬습니다.",
+      "status": "decision"
+    },
+    {
+      "project": "사진 정리",
+      "action": "외장 디스크 연결하기",
+      "status": "blocked"
+    }
+  ],
+  "codexActions": [
+    {
+      "project": "블로그",
+      "action": "고른 제목에 맞춰 본문 첫 단락 다시 쓰기",
+      "reason": "제목을 고르면 바로 이어갑니다."
+    },
+    {
+      "project": "가계부",
+      "action": "카드 내역을 항목별로 나눠 표 만들기"
+    }
+  ]
+}

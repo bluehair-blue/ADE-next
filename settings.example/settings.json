@@ -1,0 +1,32 @@
+{
+  "runtimeDir": "runtime",
+  "port": 47950,
+  "policyFile": "",
+  "skillsDir": "",
+  "projects": {
+    "workspaceRoot": "",
+    "roots": [],
+    "paths": [],
+    "newProjectDir": "",
+    "notes": "",
+    "indexSkip": []
+  },
+  "connections": [],
+  "defaults": {
+    "main": "",
+    "worker": "",
+    "consult": []
+  },
+  "routing": {
+    "copilotFirst": false
+  },
+  "claudeExe": "",
+  "widget": {
+    "font": "",
+    "monitor": "primary",
+    "todo": {
+      "source": ""
+    },
+    "usage": []
+  }
+}

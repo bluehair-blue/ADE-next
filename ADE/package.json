@@ -1,0 +1,39 @@
+{
+  "name": "ade-next",
+  "version": "0.6.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/start.mjs",
+    "start:browser": "node src/start.mjs --open-browser",
+    "login": "node src/login.mjs",
+    "doctor": "node src/doctor.mjs",
+    "test": "node --import ./tests/fixtures/test-settings.mjs --test tests/*.test.mjs",
+    "check": "node --check src/server.mjs",
+    "desktop:build": "powershell -NoProfile -File scripts/Build-Desktop.ps1",
+    "markdown:assets": "node scripts/Sync-MarkdownAssets.mjs"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "1.6.1",
+    "@earendil-works/pi-coding-agent": "1.6.1",
+    "@earendil-works/pi-tui": "1.6.1",
+    "@highlightjs/cdn-assets": "11.12.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@xterm/addon-serialize": "0.14.0",
+    "@xterm/headless": "6.0.0",
+    "dompurify": "3.4.17",
+    "google-auth-library": "11.3.0",
+    "marked": "18.1.3",
+    "mdast-util-from-markdown": "2.0.2",
+    "node-pty": "1.1.0",
+    "playwright": "1.64.1",
+    "proper-lockfile": "4.1.2",
+    "smol-toml": "1.9.1",
+    "turndown": "7.2.5",
+    "turndown-plugin-gfm": "1.0.2",
+    "undici": "8.10.2"
+  }
+}

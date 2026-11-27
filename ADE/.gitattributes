@@ -1,0 +1,3 @@
+# Preserve the upstream bytes of locally served Markdown dependencies.
+public/vendor/*.js -text
+public/vendor/*.LICENSE -text

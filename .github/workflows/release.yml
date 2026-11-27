@@ -1,0 +1,55 @@
+# v로 시작하는 태그를 올리면 위젯을 빌드해 Release에 CodexNext-widget.zip으로 붙인다. Install.ps1이 이 묶음을 받아 app/에 푼다.
+# 창을 띄우는 검사(--test-design, 관제 창)는 화면 없는 실행기에서 돌리지 않고, 받은 묶음으로 각자의 PC에서 돌린다.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  widget:
+    runs-on: windows-latest
+    env:
+      # 태그 이름은 셸 본문에 바로 넣지 않고 환경변수로 넘긴다.
+      RELEASE_TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # 디버그 파일을 만들지 않고 소스 경로를 /_/로 바꿔, 빌드한 곳의 경로가 실행 파일에 남지 않게 한다.
+      - name: Build
+        shell: pwsh
+        run: dotnet publish src/CodexNext.csproj -c Release -o app -p:DebugType=none -p:DebugSymbols=false -p:ContinuousIntegrationBuild=true
+
+      # 검사가 app/에 무엇을 남기더라도 묶음에 들지 않게 먼저 묶는다.
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path app\* -DestinationPath CodexNext-widget.zip
+          if (Get-ChildItem app -Recurse -Filter *.pdb) { throw 'pdb가 묶음에 들었다' }
+
+      - name: Self tests
+        shell: pwsh
+        run: |
+          foreach ($flag in '--self-test', '--test-ade-integration') {
+            $log = Join-Path $env:RUNNER_TEMP ($flag.TrimStart('-') + '.log')
+            $process = Start-Process -FilePath app\CodexNext.exe -ArgumentList $flag -Wait -PassThru -RedirectStandardError $log
+            if ($process.ExitCode -ne 0) { Get-Content $log -ErrorAction SilentlyContinue; throw "$flag exit $($process.ExitCode)" }
+            "$flag passed"
+          }
+
+      # 같은 태그로 다시 돌리면 이미 있는 Release에 묶음만 바꿔 붙인다.
+      - name: Release
+        shell: pwsh
+        run: |
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) { gh release upload $env:RELEASE_TAG CodexNext-widget.zip --clobber }
+          else { gh release create $env:RELEASE_TAG CodexNext-widget.zip --title $env:RELEASE_TAG --generate-notes }
+          if ($LASTEXITCODE -ne 0) { throw "release exit $LASTEXITCODE" }

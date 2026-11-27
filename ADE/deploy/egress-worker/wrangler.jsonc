@@ -1,0 +1,20 @@
+{
+  "name": "vertex-hub",
+  "main": "worker.mjs",
+  // 설치된 wrangler의 workerd가 지원하는 날짜 안에서 고른다.
+  "compatibility_date": "2026-04-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "placement": { "region": "aws:us-east-1" },
+  "observability": { "enabled": false },
+  "env": {
+    // 같은 코드를 placement 없이 띄우는 두 번째 Worker(선택). 요청이 들어온 곳 근처에서 나간다. Vertex 경로 전환의 대체 경로(lax)로 쓴다.
+    "noplace": {
+      "name": "vertex-hub-noplace",
+      "workers_dev": true,
+      "preview_urls": false,
+      "placement": { "mode": "off" },
+      "observability": { "enabled": false }
+    }
+  }
+}

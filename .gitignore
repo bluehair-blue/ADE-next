@@ -1,0 +1,17 @@
+# 각자의 설정과 실행 기록. 설정은 settings.example/을 settings/로 복사해 고친다.
+/settings/
+/runtime/
+/data/
+/qa/
+
+# 위젯 빌드와 받은 실행 파일
+/app/
+/app-*/
+/src/bin/
+/src/obj/
+
+# 의존성과 비밀 값
+node_modules/
+.env
+.wrangler/
+*.log

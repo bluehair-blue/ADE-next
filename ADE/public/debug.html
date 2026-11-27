@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ADE · 진단</title>
+<script>try{document.documentElement.dataset.theme=localStorage.getItem('ade-monitor-theme')||(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark')}catch{}</script>
+<link rel="stylesheet" href="/design.css">
+<link rel="stylesheet" href="/debug.css">
+</head>
+<body data-surface="debug">
+<header class="app-header">
+  <a href="/monitor.html">관제로 돌아가기</a>
+  <div class="project-heading"><strong>진단</strong></div>
+  <nav class="debug-tabs" role="tablist" aria-label="진단 보기 탭">
+    <button type="button" class="debug-tab active" data-debug-tab="logs" role="tab" aria-selected="true">서버 로그</button>
+    <button type="button" class="debug-tab" data-debug-tab="events" role="tab" aria-selected="false">실행 이벤트</button>
+    <button type="button" class="debug-tab" data-debug-tab="capabilities" role="tab" aria-selected="false">환경 진단</button>
+  </nav>
+  <button data-theme-toggle type="button" title="화면 테마 변경">테마</button>
+  <button id="refresh" type="button">새로고침</button>
+  <a id="bundle-download" class="primary-link" href="/api/debug/bundle" download>진단 묶음 다운로드</a>
+</header>
+
+<section id="panel-logs" class="debug-view">
+  <div class="debug-status">
+    <span id="status" role="status">로그 상태를 조회하는 중입니다.</span>
+    <details>
+      <summary>저장 위치</summary>
+      <code id="directory"></code>
+      <pre id="logger-status"></pre>
+    </details>
+  </div>
+  <p id="write-error" role="alert" hidden></p>
+  <form id="filters" class="debug-filters">
+    <label class="search-filter">검색<input id="query" type="search" placeholder="메시지·작업 ID 등"></label>
+    <label>수준<select id="level"><option value="">전체</option><option>debug</option><option>info</option><option>warn</option><option>error</option></select></label>
+    <button class="primary-link" type="submit">조회</button>
+    <details>
+      <summary>상세 필터</summary>
+      <div class="advanced-filters">
+        <label>파일<select id="file"><option value="">전체 파일</option></select></label>
+        <label>구성 요소<input id="component" list="components" placeholder="전체"><datalist id="components"></datalist></label>
+        <label>이벤트<input id="event" list="events" placeholder="전체"><datalist id="events"></datalist></label>
+        <label>조회 수<select id="limit"><option>200</option><option>500</option><option>1000</option></select></label>
+      </div>
+    </details>
+  </form>
+  <main class="debug-layout">
+    <section class="records-panel">
+      <div class="records-head">
+        <span id="record-count"></span>
+        <a id="file-download" hidden download>선택 파일 다운로드</a>
+      </div>
+      <div class="records-scroll">
+        <table>
+          <thead><tr><th>시각</th><th>수준</th><th>구성 요소 · 이벤트</th><th>내용</th></tr></thead>
+          <tbody id="records"></tbody>
+        </table>
+        <p id="empty" class="empty" hidden>조건에 맞는 기록이 없습니다.</p>
+      </div>
+    </section>
+    <aside class="record-panel">
+      <div class="record-head"><h1>선택한 기록</h1><button id="copy-record" type="button" disabled>복사</button></div>
+      <p id="record-meta" class="muted">목록에서 기록을 선택하세요.</p>
+      <div id="payload-actions" hidden>
+        <button id="payload-load" type="button">전체 기록 불러오기</button>
+        <a id="payload-download" download>원문 다운로드</a>
+      </div>
+      <pre id="record-detail" tabindex="0"></pre>
+    </aside>
+  </main>
+  <footer class="debug-foot">
+    <details>
+      <summary>검색 범위와 기록 보관</summary>
+      <p>검색은 최근 로그 색인에 적용됩니다(최대 8 MiB, 파일당 2 MiB). 분리 저장된 대형 원문은 파일 또는 진단 묶음으로 내려받을 수 있습니다.</p>
+    </details>
+  </footer>
+</section>
+
+<section id="panel-events" class="debug-view" hidden>
+  <div class="debug-filters">
+    <label>프로젝트<select id="events-project"><option value="">전체 프로젝트</option></select></label>
+    <label>유형<select id="events-kind">
+      <option value="all">전체 이벤트</option>
+      <option value="tools">도구 실행</option>
+      <option value="shared">공유 메시지</option>
+      <option value="terminal">터미널 출력</option>
+    </select></label>
+    <label class="search-filter">검색<input id="events-query" type="search" placeholder="워커 · 도구 · 본문 찾기"></label>
+    <button id="events-older" class="primary-link" type="button">이전 기록</button>
+    <button id="events-latest" class="primary-link" type="button" hidden>최신 기록</button>
+  </div>
+  <div class="events-scroll" id="events-log"></div>
+</section>
+
+<section id="panel-capabilities" class="debug-view" hidden>
+  <div class="cap-grid">
+    <section class="cap-card">
+      <h2>서비스 및 런타임 상태</h2>
+      <pre id="cap-health"></pre>
+    </section>
+    <section class="cap-card">
+      <h2>로컬 도구 및 기능(capabilities)</h2>
+      <pre id="cap-capabilities"></pre>
+    </section>
+    <section class="cap-card">
+      <h2>공급자 연결 상세</h2>
+      <pre id="cap-providers"></pre>
+    </section>
+  </div>
+</section>
+
+<div id="notice" role="status" hidden></div>
+<script type="module" src="/debug.js"></script>
+</body>
+</html>

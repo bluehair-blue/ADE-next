@@ -1,0 +1,1156 @@
+// 오른쪽 집중 보기(.session-reader)와 1600px 이상 고정 미리보기(.preview-pane).
+// 참여자 전환 칩, 의견 2열 비교, 4탭(응답 / 지시 · 도구 / 결과물 / 대화), 200ms 스트리밍 마크다운 배칭을 맡는다.
+import { setMarkdown, showMarkdownPreview, isMarkdownArtifact } from './markdown.js';
+import { statusMark, STATUS_NAMES, uiIcon } from './monitor-icons.js';
+import { artifactIcon } from './artifact-icons.js';
+import { showImagePreview, patchHTML } from './ui-interaction.js';
+import {
+  displayText,
+  sessionDurationLong,
+  sessionWait,
+  monitorOperation,
+  pacingText,
+  retryText,
+  operationHistory,
+  toolGroups,
+  toolPreview,
+} from './monitor-data.js';
+
+const live = new Set(['running', 'waiting']);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const stamp = v => { const t = Date.parse(v); return Number.isFinite(t) ? t : 0; };
+
+function setText(el, value) {
+  const text = String(value ?? '');
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+function safeURL(value) {
+  try {
+    const u = new URL(value, location.href);
+    return /^https?:$/.test(u.protocol) ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function whenClock(at) {
+  const t = stamp(at);
+  return t ? new Date(t).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+}
+
+function formatInterventions(interventions = []) {
+  return interventions.map(entry => ({
+    kind: ({ message: '추가 지시', replace: '지시 교체' })[entry?.type] || '지시 변경',
+    at: entry?.at || entry?.timestamp || '',
+    text: typeof entry === 'string' ? entry : String(entry?.text ?? entry?.message ?? JSON.stringify(entry)),
+  }));
+}
+
+function rawJson(value) {
+  return JSON.stringify(value, (k, item) => k === 'data' && typeof item === 'string' && item.length > 1000 ? '[binary data]' : item, 2);
+}
+
+export function createThreadReader({
+  readerEl,
+  titleEl,
+  metaEl,
+  participantsBarEl,
+  participantChipsEl,
+  compareBtnEl,
+  tabsEl,
+  tabCountToolsEl,
+  tabCountArtifactsEl,
+  tabCountConvEl,
+  bodyEl,
+  previewPaneEl,
+  pinnedNameEl,
+  pinnedExternalEl,
+  pinnedRefreshEl,
+  pinnedCloseEl,
+  pinnedContentEl,
+  pinnedPathEl,
+  pinnedCopyPathEl,
+  apiFetch,
+  onSelectParticipant,
+  onSelectTab,
+  onToggleCompare,
+  onOpenArtifact,
+  onNotice,
+}) {
+  let detail = null;
+  let detailSeq = null;
+  let stateRef = null;
+  let inlineArtifact = null;
+  let inlineRenderedKey = '';
+  let inlineController = null;
+  let pinnedArtifact = null;
+  let pinnedRenderedKey = '';
+  let pinnedController = null;
+  let standaloneFile = null;
+  let standaloneRenderedKey = '';
+  let standaloneController = null;
+  let streamTimer = null;
+  let renderedSignature = '';
+  let toolNodes = new Map();
+  let activeProseEl = null;
+  const CONV_STEP = 100;
+  let convVisibleCount = CONV_STEP;
+
+  function workerOf(workerId) {
+    return (stateRef?.workers || []).find(w => w.id === workerId);
+  }
+
+  function providerLabel(id) {
+    return (stateRef?.providers || []).find(p => p.id === id)?.name
+      || ({ gpt: 'GPT', gemini: 'Gemini', claude: 'Claude', copilot: 'Copilot' })[id]
+      || id || '';
+  }
+
+  function projectNameOf(id) {
+    return (stateRef?.projects || []).find(p => p.id === id)?.name || '';
+  }
+
+  async function copyText(text, okMessage = '복사했습니다.') {
+    try {
+      await navigator.clipboard.writeText(String(text ?? ''));
+      onNotice?.(okMessage, false);
+    } catch {
+      onNotice?.('클립보드에 복사하지 못했습니다.', true);
+    }
+  }
+
+  async function renderArtifactInto(box, artifact, { force = false, controllerRef }) {
+    controllerRef.current?.abort();
+    const controller = controllerRef.current = new AbortController();
+    box.replaceChildren();
+    if (!artifact) {
+      box.innerHTML = '<p class="empty">결과물을 선택하면 미리보기가 열립니다.</p>';
+      return;
+    }
+    const url = safeURL(artifact.url);
+    if (!url) {
+      box.innerHTML = '<p class="empty">파일 주소를 준비하는 중입니다.</p>';
+      return;
+    }
+    const u = new URL(url);
+    u.searchParams.set('_ade_v', String(force ? Date.now() : artifact.version || ''));
+    const name = (artifact.path || artifact.name || '').toLowerCase();
+
+    if (artifact.kind === 'image' || /\.(png|jpe?g|gif|webp|avif|svg|bmp)$/.test(name)) {
+      const img = document.createElement('img');
+      img.src = u.href;
+      img.alt = artifact.name || '결과 이미지';
+      img.onerror = () => { if (!controller.signal.aborted) onNotice?.('이미지를 불러오지 못했습니다.', true); };
+      showImagePreview(box, img);
+      return;
+    }
+    if (['audio', 'video'].includes(artifact.kind) || /\.(mp4|webm|mp3|wav|ogg)$/.test(name)) {
+      const media = document.createElement(artifact.kind === 'audio' || /\.(mp3|wav|ogg)$/.test(name) ? 'audio' : 'video');
+      media.controls = true;
+      media.preload = 'metadata';
+      media.src = u.href;
+      box.append(media);
+      return;
+    }
+    if (['program', 'html', 'web', 'app', 'pdf'].includes(artifact.kind) || /\.(html?|pdf)$/.test(name)) {
+      const frame = document.createElement('iframe');
+      frame.title = artifact.name || '결과물 미리보기';
+      frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups' + (u.origin !== location.origin ? ' allow-same-origin' : ''));
+      frame.src = u.href;
+      box.append(frame);
+      return;
+    }
+
+    const pre = document.createElement('pre');
+    pre.textContent = '파일을 읽는 중입니다.';
+    box.append(pre);
+    try {
+      const res = await apiFetch(u.href, { method: 'GET', signal: controller.signal });
+      if (!res.ok) throw new Error(`파일 읽기 실패 (${res.status})`);
+      const text = await res.text();
+      if (controller.signal.aborted) return;
+      if (isMarkdownArtifact(artifact, res)) {
+        showMarkdownPreview(box, text, u.href);
+        return;
+      }
+      let formatted = text;
+      if (/\.json$/i.test(name)) {
+        try { formatted = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+      }
+      pre.textContent = formatted;
+    } catch (err) {
+      if (!controller.signal.aborted) pre.textContent = err.message;
+    }
+  }
+
+  const inlineCtrlHolder = { get current() { return inlineController; }, set current(v) { inlineController = v; } };
+  const pinnedCtrlHolder = { get current() { return pinnedController; }, set current(v) { pinnedController = v; } };
+  const standaloneCtrlHolder = { get current() { return standaloneController; }, set current(v) { standaloneController = v; } };
+
+  async function openAndSyncArtifact(artifact) {
+    if (!artifact?.projectId || !artifact?.path) return artifact;
+    try {
+      const opened = await onOpenArtifact?.(artifact.projectId, artifact.path);
+      return opened || artifact;
+    } catch {
+      return artifact;
+    }
+  }
+
+  async function setPinned(artifact, { force = false, notifyServer = true } = {}) {
+    if (!artifact) {
+      pinnedArtifact = null;
+      pinnedRenderedKey = '';
+      pinnedController?.abort();
+      delete document.body.dataset.preview;
+      pinnedContentEl.replaceChildren();
+      return;
+    }
+    document.body.dataset.preview = 'open';
+    const target = notifyServer ? await openAndSyncArtifact(artifact) : artifact;
+    pinnedArtifact = target;
+    setText(pinnedNameEl, target.name || target.path || '결과물');
+    setText(pinnedPathEl, target.path || target.name || '');
+    const href = safeURL(target.url);
+    if (href) pinnedExternalEl.href = href;
+    else pinnedExternalEl.removeAttribute('href');
+    const renderKey = `${target.id}:${force ? Date.now() : target.version || ''}`;
+    if (!force && pinnedRenderedKey === renderKey) return;
+    pinnedRenderedKey = renderKey;
+    await renderArtifactInto(pinnedContentEl, target, { force, controllerRef: pinnedCtrlHolder });
+  }
+
+  pinnedCloseEl.onclick = () => { void setPinned(null); };
+  pinnedRefreshEl.onclick = () => { if (pinnedArtifact) void setPinned(pinnedArtifact, { force: true, notifyServer: true }); };
+  pinnedCopyPathEl.onclick = () => { if (pinnedArtifact) void copyText(pinnedArtifact.path || pinnedArtifact.name || '', '파일 경로를 복사했습니다.'); };
+
+  participantChipsEl.addEventListener('click', event => {
+    const btn = event.target.closest('.p-chip[data-participant-id]');
+    if (btn) onSelectParticipant?.(btn.dataset.participantId);
+  });
+
+  compareBtnEl.addEventListener('click', () => onToggleCompare?.());
+
+  tabsEl.addEventListener('click', event => {
+    const btn = event.target.closest('.r-tab[data-tab]');
+    if (btn) onSelectTab?.(btn.dataset.tab);
+  });
+
+  function activeParticipant() {
+    if (!detail?.participants?.length) return null;
+    return detail.participants.find(p => p.id === stateRef?.participantId) || detail.participants[0];
+  }
+
+  function renderHeader(now = Date.now()) {
+    if (standaloneFile) {
+      setText(titleEl, standaloneFile.name || standaloneFile.path || '파일 미리보기');
+      const pName = projectNameOf(standaloneFile.projectId);
+      setText(metaEl, [pName, standaloneFile.path].filter(Boolean).join(' · '));
+      participantsBarEl.hidden = true;
+      tabsEl.hidden = true;
+      return;
+    }
+    tabsEl.hidden = false;
+    if (!detail?.thread) {
+      setText(titleEl, '지시를 선택하면 상세 내용이 표시됩니다');
+      setText(metaEl, '');
+      participantsBarEl.hidden = true;
+      setText(tabCountToolsEl, '');
+      setText(tabCountArtifactsEl, '');
+      setText(tabCountConvEl, '');
+      return;
+    }
+
+    const thread = detail.thread;
+    const p = activeParticipant();
+    setText(titleEl, thread.title || (thread.kind === 'conversation' ? '이전 대화' : '지시 준비 중'));
+
+    const metaParts = [];
+    if (p) {
+      const roleLabel = p.role === 'director' ? '디렉터' : p.role === 'opinion' ? '의견' : '보조';
+      const prov = providerLabel(p.provider);
+      const modelInfo = [prov, p.model && p.model !== prov ? p.model : '', p.thinkingLevel || ''].filter(Boolean).join(' · ');
+      metaParts.push([roleLabel, modelInfo].filter(Boolean).join(' · '));
+      const dur = sessionDurationLong(p, now);
+      if (dur) metaParts.push((live.has(p.status) ? '경과 ' : '소요 ') + dur);
+    } else if (thread.kind === 'conversation') {
+      metaParts.push('이전 대화');
+    }
+    const projName = projectNameOf(thread.projectId);
+    const convTitle = detail.conversation?.title;
+    if (projName || convTitle) {
+      metaParts.push(projName && convTitle && convTitle !== thread.title ? `${projName} › ${convTitle}` : (projName || convTitle));
+    }
+    metaEl.innerHTML = metaParts.map(item => `<span>${esc(item)}</span>`).join('<span>·</span>');
+
+    const participants = detail.participants || [];
+    if (participants.length > 1) {
+      participantsBarEl.hidden = false;
+      let opIdx = 0;
+      const chipsHtml = participants.map(item => {
+        if (item.role === 'opinion') opIdx++;
+        const label = item.role === 'director'
+          ? `디렉터 · ${providerLabel(item.provider) || item.model || '메인'}`
+          : item.role === 'opinion'
+            ? `의견 ${opIdx} · ${providerLabel(item.provider) || item.model || ''}`
+            : `보조 · ${providerLabel(item.provider) || item.title || ''}`;
+        const w = item.status === 'waiting' ? sessionWait(item, workerOf(item.workerId), now) : null;
+        const isActive = !stateRef?.compareOpinions && p?.id === item.id;
+        return `<button type="button" class="p-chip${isActive ? ' active' : ''}${item.status === 'failed' ? ' failed' : ''}" data-participant-id="${esc(item.id)}">`
+          + `${statusMark(item.status || 'completed', { remaining: w?.fraction })}`
+          + `<span>${esc(label)}</span>`
+          + `</button>`;
+      }).join('');
+      if (participantChipsEl._html !== chipsHtml) {
+        participantChipsEl._html = chipsHtml;
+        participantChipsEl.innerHTML = chipsHtml;
+      }
+      const opinions = participants.filter(item => item.role === 'opinion');
+      compareBtnEl.hidden = opinions.length < 2;
+      compareBtnEl.classList.toggle('active', Boolean(stateRef?.compareOpinions && opinions.length >= 2));
+    } else {
+      participantsBarEl.hidden = true;
+    }
+
+    const toolTotal = p ? Math.max(Number(p.toolCount) || 0, toolGroups(p.events || []).size) : 0;
+    const artTotal = (detail.artifacts || []).length;
+    const convTotal = Number(detail.totalMessages) || (detail.messages || []).length;
+    setText(tabCountToolsEl, toolTotal ? String(toolTotal) : '');
+    setText(tabCountArtifactsEl, artTotal ? String(artTotal) : '');
+    setText(tabCountConvEl, convTotal ? String(convTotal) : '');
+
+    for (const btn of tabsEl.querySelectorAll('.r-tab[data-tab]')) {
+      btn.classList.toggle('active', btn.dataset.tab === stateRef?.tab);
+    }
+  }
+
+  function bindRequestViewer(detailsEl, participant) {
+    const select = detailsEl.querySelector('.request-select');
+    const pre = detailsEl.querySelector('pre');
+    const note = detailsEl.querySelector('.request-note');
+    let ticket = 0, list = [];
+
+    async function loadOne() {
+      const item = list[Number(select.value)];
+      if (!item || !participant?.workerId) return;
+      const mine = ++ticket;
+      setText(pre, '요청 원문을 읽는 중입니다.');
+      try {
+        const res = await apiFetch(`/api/requests?workerId=${encodeURIComponent(participant.workerId)}&id=${encodeURIComponent(item.id)}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `요청 조회 실패 (${res.status})`);
+        if (mine === ticket) setText(pre, rawJson(data));
+      } catch (err) {
+        if (mine === ticket) setText(pre, err.message);
+      }
+    }
+
+    select.onchange = loadOne;
+    detailsEl.addEventListener('toggle', async () => {
+      const mine = ++ticket;
+      list = [];
+      select.replaceChildren();
+      select.hidden = true;
+      setText(pre, '');
+      setText(note, '');
+      if (!detailsEl.open) return;
+      if (!participant?.workerId) {
+        setText(note, '워커 정보가 없어 요청 원문을 찾을 수 없습니다.');
+        return;
+      }
+      setText(note, '요청 기록을 찾는 중입니다.');
+      try {
+        const res = await apiFetch(`/api/requests?workerId=${encodeURIComponent(participant.workerId)}&summary=1`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `요청 목록 조회 실패 (${res.status})`);
+        if (mine !== ticket) return;
+        list = Array.isArray(data) ? data : data.requests || [];
+      } catch (err) {
+        if (mine === ticket) setText(note, '요청 기록을 불러오지 못했습니다: ' + err.message);
+        return;
+      }
+      if (!list.length) {
+        setText(note, '이 워커가 보낸 요청 기록이 없습니다.');
+        return;
+      }
+      select.replaceChildren(...list.map((item, idx) => {
+        const opt = document.createElement('option');
+        opt.value = String(idx);
+        opt.textContent = item.at ? whenClock(item.at) : item.id || `요청 ${idx + 1}`;
+        return opt;
+      }));
+      const start = stamp(participant.startedAt), end = stamp(participant.endedAt);
+      let chosen = list.length - 1;
+      if (start) {
+        for (let i = list.length - 1; i >= 0; i--) {
+          const at = stamp(list[i].at);
+          if (at && at >= start - 1000 && (!end || at <= end + 5000)) { chosen = i; break; }
+        }
+      }
+      select.value = String(chosen);
+      select.hidden = list.length < 2;
+      setText(note, `이 워커가 보낸 요청 ${list.length}건 · 인증 비밀값 제외`);
+      await loadOne();
+    });
+  }
+
+  function updateToolsList(container, participant) {
+    const groups = toolGroups(participant?.events || []);
+    const validKeys = new Set(groups.keys());
+    for (const [k, node] of toolNodes) {
+      if (!validKeys.has(k)) {
+        node.remove();
+        toolNodes.delete(k);
+      }
+    }
+    if (!groups.size) {
+      if (!container.querySelector('.empty')) container.innerHTML = '<p class="empty">기록된 도구 호출이 없습니다.</p>';
+      return;
+    }
+    container.querySelector('.empty')?.remove();
+    let prev = null;
+    for (const [k, group] of groups) {
+      let node = toolNodes.get(k);
+      if (!node) {
+        node = document.createElement('details');
+        node.className = 'tool-line';
+        node.dataset.toolKey = k;
+        node.innerHTML = '<summary><span class="tool-name"></span><span class="tool-preview"></span><span class="tool-status"></span></summary><pre></pre>';
+        node.addEventListener('toggle', () => {
+          setText(node.querySelector('pre'), node.open ? displayText(node._payload) : '');
+        });
+        toolNodes.set(k, node);
+      }
+      const { start, end } = group;
+      node._payload = { input: start?.args ?? start?.input, output: end?.result ?? end?.output, error: end?.error };
+      const failed = Boolean(end && (end.isError || end.error || end.type === 'tool_error' || end.result?.isError || end.result?.details?.isError));
+      const name = start?.name || end?.name || start?.tool || end?.tool || '도구';
+      setText(node.querySelector('.tool-name'), name);
+      const preview = toolPreview(group);
+      const prevEl = node.querySelector('.tool-preview');
+      setText(prevEl, preview);
+      prevEl.title = preview;
+      const statusEl = node.querySelector('.tool-status');
+      statusEl.classList.toggle('failed', failed);
+      const durSeconds = start?.at && end?.at ? Math.max(0, Math.round((stamp(end.at) - stamp(start.at)) / 1000)) : null;
+      const label = end ? (failed ? '실패' : '종료') : '실행 중';
+      patchHTML(statusEl, `${durSeconds != null ? `${durSeconds}초 · ` : ''}${uiIcon(end ? (failed ? 'error' : 'check') : 'running')}<span>${label}</span>`);
+      if (node.open) setText(node.querySelector('pre'), displayText(node._payload));
+
+      const expected = prev ? prev.nextElementSibling : container.firstElementChild;
+      if (expected !== node) container.insertBefore(node, expected);
+      prev = node;
+    }
+  }
+
+  function updateRetryBanner(root, participant, now = Date.now()) {
+    const retryBox = root.querySelector('.run-retry');
+    const historyBox = root.querySelector('.retry-history');
+    if (!retryBox || !historyBox || !participant) return;
+    const worker = workerOf(participant.workerId);
+    const op = monitorOperation(worker);
+    const wait = participant.status === 'waiting' ? sessionWait(participant, worker, now) : null;
+    const activeOp = op && (!op.runId || op.runId === participant.runId) && live.has(participant.status);
+    if (activeOp) {
+      retryBox.hidden = false;
+      setText(retryBox.querySelector('.retry-status'), op.kind === 'pacing' ? pacingText(op, now) : retryText(op, now));
+    } else if (wait) {
+      retryBox.hidden = false;
+      setText(retryBox.querySelector('.retry-status'), `${wait.kind === 'pacing' ? '호출 간격 조절' : '자동 재시도'} · ${wait.seconds}초 후`);
+    } else {
+      retryBox.hidden = true;
+    }
+
+    const hist = operationHistory({ events: participant.events || [] });
+    historyBox.hidden = !hist.length;
+    if (hist.length) {
+      const sig = JSON.stringify(hist);
+      if (historyBox._sig !== sig) {
+        historyBox._sig = sig;
+        historyBox.querySelector('ul').replaceChildren(...hist.map(entry => {
+          const li = document.createElement('li');
+          li.textContent = [whenClock(entry.at), entry.text, entry.reason].filter(Boolean).join(' · ');
+          return li;
+        }));
+      }
+    }
+  }
+
+  function renderResponseBody() {
+    const participants = detail.participants || [];
+    const opinions = participants.filter(p => p.role === 'opinion');
+    if (stateRef?.compareOpinions && opinions.length >= 2) {
+      activeProseEl = null;
+      const wrap = document.createElement('div');
+      wrap.className = 'opinion-compare';
+      opinions.forEach((op, idx) => {
+        const col = document.createElement('section');
+        col.className = 'opinion-col';
+        col.dataset.opinionId = op.id;
+        const head = document.createElement('div');
+        head.className = 'opinion-col-head';
+        const label = document.createElement('span');
+        label.textContent = [`의견 ${idx + 1}`, providerLabel(op.provider), op.model, STATUS_NAMES[op.status] || ''].filter(Boolean).join(' · ');
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'copy-btn';
+        copyBtn.dataset.markdownCopy = '';
+        copyBtn.textContent = '마크다운 원문 복사';
+        copyBtn.onclick = () => void copyText(op.output || '', '마크다운 원문을 복사했습니다.');
+        head.append(label, copyBtn);
+        col.append(head);
+        if (op.error) {
+          const err = document.createElement('p');
+          err.className = 'failure-banner';
+          err.textContent = op.error;
+          col.append(err);
+        }
+        const md = document.createElement('div');
+        if (op.output) setMarkdown(md, op.output);
+        else {
+          md.className = 'muted';
+          md.textContent = live.has(op.status) ? '의견을 작성하는 중입니다.' : '기록된 응답이 없습니다.';
+        }
+        col.append(md);
+        wrap.append(col);
+      });
+      bodyEl.replaceChildren(wrap);
+      return;
+    }
+
+    const p = activeParticipant();
+    if (!p) {
+      activeProseEl = null;
+      const msgs = detail.messages || [];
+      const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant');
+      if (lastAssistant) {
+        const article = document.createElement('article');
+        article.className = 'prose';
+        const bar = document.createElement('div');
+        bar.className = 'prose-toolbar';
+        const info = document.createElement('span');
+        info.textContent = '이전 대화의 마지막 응답';
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'copy-btn';
+        copyBtn.dataset.markdownCopy = '';
+        copyBtn.textContent = '마크다운 원문 복사';
+        copyBtn.onclick = () => void copyText(lastAssistant.text, '마크다운 원문을 복사했습니다.');
+        bar.append(info, copyBtn);
+        const content = document.createElement('div');
+        setMarkdown(content, lastAssistant.text);
+        article.append(bar, content);
+        bodyEl.replaceChildren(article);
+      } else {
+        bodyEl.innerHTML = '<p class="empty">표시할 응답이 없습니다. 대화 탭에서 전체 기록을 볼 수 있습니다.</p>';
+      }
+      return;
+    }
+
+    const article = document.createElement('article');
+    article.className = 'prose';
+    if (p.status === 'failed' || p.error) {
+      const banner = document.createElement('div');
+      banner.className = 'failure-banner';
+      banner.setAttribute('role', 'alert');
+      banner.textContent = p.error || '실행 중 오류가 발생했습니다.';
+      article.append(banner);
+    }
+
+    const toolbar = document.createElement('div');
+    toolbar.className = 'prose-toolbar';
+    const statusInfo = document.createElement('span');
+    statusInfo.className = 'stream-status-text';
+    statusInfo.textContent = live.has(p.status)
+      ? '실시간 응답 스트리밍 중 · 맨 아래 자동 따라감'
+      : [STATUS_NAMES[p.status] || '완료', p.tokens ? `토큰 ${Number(p.tokens).toLocaleString('ko-KR')}` : ''].filter(Boolean).join(' · ');
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'copy-btn';
+    copyBtn.dataset.markdownCopy = '';
+    copyBtn.textContent = '마크다운 원문 복사';
+    copyBtn.onclick = () => void copyText(activeParticipant()?.output || '', '마크다운 원문을 복사했습니다.');
+    toolbar.append(statusInfo, copyBtn);
+
+    const content = document.createElement('div');
+    content.className = 'run-output-stream';
+    activeProseEl = content;
+    if (p.output) {
+      setMarkdown(content, p.output);
+    } else if (!p.error) {
+      content.innerHTML = `<p class="muted">${live.has(p.status) ? '응답을 기다리는 중입니다.' : '기록된 응답이 없습니다.'}</p>`;
+    }
+    article.append(toolbar, content);
+    bodyEl.replaceChildren(article);
+  }
+
+  function renderToolsBody() {
+    activeProseEl = null;
+    toolNodes = new Map();
+    const p = activeParticipant();
+    if (!p) {
+      bodyEl.innerHTML = '<p class="empty">실행 기록이 없는 이전 대화입니다.</p>';
+      return;
+    }
+
+    const wrap = document.createElement('div');
+    wrap.className = 'tools-tab-root';
+    wrap.innerHTML = `
+      <div class="run-retry" hidden><span class="retry-status" role="status"></span></div>
+      <details class="retry-history" hidden><summary>호출 대기·재시도 기록</summary><ul></ul></details>
+      <section class="detail-section instruction-section">
+        <div class="section-head">
+          <h3>전달된 지시 원문</h3>
+          <button type="button" class="copy-btn inst-copy-btn" data-markdown-copy="">마크다운 원문 복사</button>
+        </div>
+        <div class="run-instruction"></div>
+      </section>
+      <section class="detail-section files-section" hidden>
+        <div class="section-head"><h3>대상 파일</h3></div>
+        <ul class="target-files-list"></ul>
+      </section>
+      <section class="detail-section interventions-section" hidden>
+        <div class="section-head"><h3>추가 지시 이력</h3></div>
+        <ol class="interventions-list"></ol>
+      </section>
+      <section class="detail-section tool-calls-section">
+        <div class="section-head"><h3>도구 실행</h3></div>
+        <div class="run-tools"></div>
+      </section>
+      <details class="detail-section run-requests">
+        <summary>실제 요청 원문</summary>
+        <p class="request-note"></p>
+        <select class="request-select" aria-label="요청 선택" hidden></select>
+        <pre></pre>
+      </details>
+    `;
+
+    wrap.querySelector('.inst-copy-btn').onclick = () => void copyText(p.instruction || '', '지시 원문을 복사했습니다.');
+    const instEl = wrap.querySelector('.run-instruction');
+    if (p.instruction) setMarkdown(instEl, p.instruction);
+    else instEl.innerHTML = '<p class="muted">기록된 지시 원문이 없습니다.</p>';
+
+    const files = Array.isArray(p.files) ? p.files : [];
+    const filesSec = wrap.querySelector('.files-section');
+    filesSec.hidden = !files.length;
+    if (files.length) {
+      filesSec.querySelector('ul').replaceChildren(...files.map(f => {
+        const li = document.createElement('li');
+        li.className = 'mono';
+        li.textContent = String(f);
+        return li;
+      }));
+    }
+
+    const interventions = formatInterventions(p.interventions);
+    const intSec = wrap.querySelector('.interventions-section');
+    intSec.hidden = !interventions.length;
+    if (interventions.length) {
+      intSec.querySelector('ol').replaceChildren(...interventions.map(entry => {
+        const li = document.createElement('li');
+        li.textContent = [entry.kind, entry.at ? whenClock(entry.at) : '', entry.text].filter(Boolean).join(' · ');
+        return li;
+      }));
+    }
+
+    updateRetryBanner(wrap, p);
+    updateToolsList(wrap.querySelector('.run-tools'), p);
+    bindRequestViewer(wrap.querySelector('.run-requests'), p);
+    bodyEl.replaceChildren(wrap);
+  }
+
+  async function selectInlineArtifact(artifact, { force = false, notifyServer = true } = {}) {
+    if (!artifact) return;
+    const target = notifyServer ? await openAndSyncArtifact(artifact) : artifact;
+    inlineArtifact = target;
+    const listRoot = bodyEl.querySelector('.artifact-rows');
+    if (listRoot) {
+      for (const row of listRoot.querySelectorAll('.artifact-row')) {
+        row.classList.toggle('selected', row.dataset.artifact === target.id);
+      }
+    }
+    const titleNode = bodyEl.querySelector('.inline-preview-title');
+    const extLink = bodyEl.querySelector('.inline-external-link');
+    const box = bodyEl.querySelector('.preview-box');
+    if (!box) return;
+    setText(titleNode, target.path || target.name || '결과물');
+    const href = safeURL(target.url);
+    if (href) extLink.href = href;
+    else extLink.removeAttribute('href');
+
+    const renderKey = `${target.id}:${force ? Date.now() : target.version || ''}`;
+    if (!force && inlineRenderedKey === renderKey && box.childElementCount > 0) return;
+    inlineRenderedKey = renderKey;
+    await renderArtifactInto(box, target, { force, controllerRef: inlineCtrlHolder });
+  }
+
+  function renderArtifactListRows(container) {
+    const items = detail?.artifacts || [];
+    container.innerHTML = items.map(a => (
+      `<button type="button" class="artifact-row${inlineArtifact?.id === a.id ? ' selected' : ''}" data-artifact="${esc(a.id)}" title="${esc(a.path || a.name)}">`
+      + `${artifactIcon(a)}`
+      + `<span class="artifact-name">${esc(a.name || a.path)}</span>`
+      + `<span class="artifact-path-note mono">${esc(a.path || '')}</span>`
+      + `</button>`
+    )).join('');
+  }
+
+  function renderArtifactsBody() {
+    activeProseEl = null;
+    const items = detail?.artifacts || [];
+    if (!items.length) {
+      inlineArtifact = null;
+      inlineRenderedKey = '';
+      bodyEl.innerHTML = '<p class="empty">이 지시에서 등록된 결과물이 없습니다. 왼쪽 [파일] 모드에서 프로젝트 파일을 직접 열 수 있습니다.</p>';
+      return;
+    }
+    if (!inlineArtifact || !items.some(a => a.id === inlineArtifact.id)) {
+      inlineArtifact = items[0];
+      inlineRenderedKey = '';
+    }
+    const shell = document.createElement('div');
+    shell.className = 'artifacts-layout';
+    shell.innerHTML = `
+      <div class="artifact-rows" aria-label="결과물 목록"></div>
+      <div class="inline-preview-shell">
+        <div class="inline-preview-bar">
+          <span class="inline-preview-title mono"></span>
+          <div class="inline-preview-actions">
+            <button type="button" class="copy-btn pin-preview-btn">옆에 고정</button>
+            <a class="copy-btn inline-external-link" target="_blank" rel="noopener">새 창</a>
+            <button type="button" class="copy-btn inline-refresh-btn">새로고침</button>
+            <button type="button" class="copy-btn inline-copy-path-btn">경로 복사</button>
+          </div>
+        </div>
+        <div class="preview-box" id="preview"></div>
+      </div>
+    `;
+    const listRoot = shell.querySelector('.artifact-rows');
+    renderArtifactListRows(listRoot);
+    listRoot.addEventListener('click', event => {
+      const btn = event.target.closest('.artifact-row[data-artifact]');
+      if (!btn) return;
+      const chosen = (detail?.artifacts || []).find(a => a.id === btn.dataset.artifact);
+      if (chosen) void selectInlineArtifact(chosen, { force: false, notifyServer: true });
+    });
+    shell.querySelector('.inline-refresh-btn').onclick = () => {
+      if (inlineArtifact) void selectInlineArtifact(inlineArtifact, { force: true, notifyServer: true });
+    };
+    shell.querySelector('.inline-copy-path-btn').onclick = () => {
+      if (inlineArtifact) void copyText(inlineArtifact.path || inlineArtifact.name || '', '파일 경로를 복사했습니다.');
+    };
+    shell.querySelector('.pin-preview-btn').onclick = () => {
+      if (inlineArtifact) void setPinned(inlineArtifact, { force: false, notifyServer: true });
+    };
+    bodyEl.replaceChildren(shell);
+    void selectInlineArtifact(inlineArtifact, { force: false, notifyServer: true });
+  }
+
+  function renderConversationBody() {
+    activeProseEl = null;
+    const messages = detail?.messages || [];
+    if (!messages.length) {
+      bodyEl.innerHTML = '<p class="empty">연결된 대화 메시지 기록이 없습니다.</p>';
+      return;
+    }
+    const wrap = document.createElement('div');
+    wrap.className = 'conversation-list';
+    const startIdx = Math.max(0, messages.length - convVisibleCount);
+    if (startIdx > 0) {
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'list-more-btn conv-more-btn';
+      moreBtn.textContent = `이전 대화 더 보기 (${startIdx}건 남음)`;
+      moreBtn.onclick = () => {
+        const prevBottom = bodyEl.scrollHeight - bodyEl.scrollTop;
+        convVisibleCount += CONV_STEP;
+        renderConversationBody();
+        bodyEl.scrollTop = Math.max(0, bodyEl.scrollHeight - prevBottom);
+      };
+      wrap.append(moreBtn);
+    } else if (detail?.truncatedMessages) {
+      const note = document.createElement('p');
+      note.className = 'muted';
+      note.textContent = `최근 ${messages.length}건만 표시합니다 (전체 ${Number(detail.totalMessages) || messages.length}건).`;
+      wrap.append(note);
+    }
+    for (const msg of messages.slice(startIdx)) {
+      const turn = document.createElement('article');
+      turn.className = 'conv-turn';
+      const head = document.createElement('div');
+      head.className = 'conv-turn-head';
+      const role = document.createElement('span');
+      role.className = 'conv-role';
+      const isUser = msg.role === 'user';
+      role.textContent = isUser ? '사용자' : '어시스턴트';
+      head.append(role);
+      if (msg.at) {
+        const timeEl = document.createElement('time');
+        timeEl.textContent = whenClock(msg.at);
+        head.append(timeEl);
+      }
+      if (!isUser) {
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'copy-btn';
+        copyBtn.dataset.markdownCopy = '';
+        copyBtn.textContent = '마크다운 원문 복사';
+        copyBtn.onclick = () => void copyText(msg.text || '', '응답 원문을 복사했습니다.');
+        head.append(copyBtn);
+      }
+      turn.append(head);
+      if (isUser) {
+        const p = document.createElement('p');
+        p.className = 'conv-user-text';
+        p.textContent = msg.text || '';
+        turn.append(p);
+      } else {
+        const md = document.createElement('div');
+        setMarkdown(md, msg.text || '');
+        turn.append(md);
+      }
+      wrap.append(turn);
+    }
+    bodyEl.replaceChildren(wrap);
+  }
+
+  function renderStandaloneFileBody() {
+    activeProseEl = null;
+    const artifact = standaloneFile;
+    if (!artifact) return;
+    const shell = document.createElement('div');
+    shell.className = 'inline-preview-shell';
+    shell.innerHTML = `
+      <div class="inline-preview-bar">
+        <span class="inline-preview-title mono">${esc(artifact.path || artifact.name || '')}</span>
+        <div class="inline-preview-actions">
+          <button type="button" class="copy-btn pin-preview-btn">옆에 고정</button>
+          <a class="copy-btn inline-external-link" target="_blank" rel="noopener">새 창</a>
+          <button type="button" class="copy-btn inline-refresh-btn">새로고침</button>
+          <button type="button" class="copy-btn inline-copy-path-btn">경로 복사</button>
+        </div>
+      </div>
+      <div class="preview-box" id="preview"></div>
+    `;
+    const href = safeURL(artifact.url);
+    const extLink = shell.querySelector('.inline-external-link');
+    if (href) extLink.href = href;
+    shell.querySelector('.pin-preview-btn').onclick = () => { void setPinned(artifact, { force: false, notifyServer: false }); };
+    shell.querySelector('.inline-refresh-btn').onclick = async () => {
+      const refreshed = await openAndSyncArtifact(standaloneFile);
+      standaloneFile = refreshed;
+      standaloneRenderedKey = '';
+      await renderArtifactInto(shell.querySelector('.preview-box'), refreshed, { force: true, controllerRef: standaloneCtrlHolder });
+    };
+    shell.querySelector('.inline-copy-path-btn').onclick = () => {
+      void copyText(standaloneFile?.path || standaloneFile?.name || '', '파일 경로를 복사했습니다.');
+    };
+    bodyEl.replaceChildren(shell);
+    standaloneRenderedKey = `${artifact.id}:${artifact.version || ''}`;
+    void renderArtifactInto(shell.querySelector('.preview-box'), artifact, { force: false, controllerRef: standaloneCtrlHolder });
+  }
+
+  function renderBody() {
+    if (standaloneFile) {
+      const sig = `file:${standaloneFile.id}`;
+      if (renderedSignature !== sig) {
+        renderedSignature = sig;
+        renderStandaloneFileBody();
+      }
+      return;
+    }
+    if (!detail?.thread) {
+      renderedSignature = 'empty';
+      activeProseEl = null;
+      bodyEl.innerHTML = `<p class="empty">${(stateRef?.threads?.size || 0) ? '왼쪽 목록에서 지시를 선택하세요.' : 'Pi 콘솔에 지시하면 여기에 나타납니다'}</p>`;
+      return;
+    }
+    const p = activeParticipant();
+    const sig = [
+      detail.thread.id,
+      p?.id || 'none',
+      stateRef?.tab || 'response',
+      stateRef?.compareOpinions ? 'compare' : 'single',
+    ].join('|');
+
+    if (renderedSignature !== sig) {
+      renderedSignature = sig;
+      bodyEl.scrollTop = 0;
+      if (stateRef?.tab === 'tools') renderToolsBody();
+      else if (stateRef?.tab === 'artifacts') renderArtifactsBody();
+      else if (stateRef?.tab === 'conversation') renderConversationBody();
+      else renderResponseBody();
+      return;
+    }
+
+    // 같은 탭·참여자에서 상태나 도구만 갱신된 경우 DOM 전체를 갈아끼우지 않고 필요한 부분만 갱신한다.
+    if (stateRef?.tab === 'response') {
+      if (stateRef?.compareOpinions) {
+        for (const op of (detail.participants || []).filter(x => x.role === 'opinion')) {
+          const col = bodyEl.querySelector(`.opinion-col[data-opinion-id="${CSS.escape(op.id)}"]`);
+          const md = col?.querySelector('.markdown-body');
+          if (md && op.output) setMarkdown(md, op.output);
+        }
+      } else if (p) {
+        const statusInfo = bodyEl.querySelector('.stream-status-text');
+        if (statusInfo) {
+          setText(statusInfo, live.has(p.status)
+            ? '실시간 응답 스트리밍 중 · 맨 아래 자동 따라감'
+            : [STATUS_NAMES[p.status] || '완료', p.tokens ? `토큰 ${Number(p.tokens).toLocaleString('ko-KR')}` : ''].filter(Boolean).join(' · '));
+        }
+        let banner = bodyEl.querySelector('.failure-banner');
+        if (p.status === 'failed' || p.error) {
+          if (!banner) {
+            banner = document.createElement('div');
+            banner.className = 'failure-banner';
+            banner.setAttribute('role', 'alert');
+            bodyEl.querySelector('.prose')?.prepend(banner);
+          }
+          setText(banner, p.error || '실행 중 오류가 발생했습니다.');
+        } else if (banner) {
+          banner.remove();
+        }
+        if (activeProseEl && p.output && !streamTimer) {
+          setMarkdown(activeProseEl, p.output);
+        }
+      }
+    } else if (stateRef?.tab === 'tools' && p) {
+      const root = bodyEl.querySelector('.tools-tab-root');
+      if (root) {
+        updateRetryBanner(root, p);
+        updateToolsList(root.querySelector('.run-tools'), p);
+      }
+    } else if (stateRef?.tab === 'artifacts') {
+      const listRoot = bodyEl.querySelector('.artifact-rows');
+      if (listRoot) renderArtifactListRows(listRoot);
+      else if ((detail.artifacts || []).length) {
+        renderedSignature = '';
+        renderArtifactsBody();
+      }
+    }
+  }
+
+  function flushStream() {
+    if (streamTimer) {
+      clearTimeout(streamTimer);
+      streamTimer = null;
+    }
+    if (!detail || standaloneFile || stateRef?.tab !== 'response') return;
+    const atBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 60;
+    if (stateRef?.compareOpinions) {
+      for (const op of (detail.participants || []).filter(x => x.role === 'opinion')) {
+        const col = bodyEl.querySelector(`.opinion-col[data-opinion-id="${CSS.escape(op.id)}"]`);
+        const md = col?.querySelector('.markdown-body') || col?.lastElementChild;
+        if (md && op.output) setMarkdown(md, op.output);
+      }
+    } else {
+      const p = activeParticipant();
+      if (p && activeProseEl && p.output) {
+        setMarkdown(activeProseEl, p.output);
+      }
+    }
+    if (atBottom) bodyEl.scrollTop = bodyEl.scrollHeight;
+  }
+
+  return {
+    setDetail(nextDetail, state) {
+      standaloneFile = null;
+      standaloneController?.abort();
+      const prevThreadId = detail?.thread?.id;
+      detail = nextDetail;
+      detailSeq = typeof nextDetail?.seq === 'number' ? nextDetail.seq : null;
+      stateRef = state;
+      if (prevThreadId !== nextDetail?.thread?.id) {
+        inlineArtifact = null;
+        inlineRenderedKey = '';
+        convVisibleCount = CONV_STEP;
+      }
+      // 같은 지시를 다시 불러온 경우에도 서버에서 새로 읽은 전문·도구·메시지를 즉시 반영한다.
+      renderedSignature = '';
+      if (nextDetail) {
+        readerEl.dataset.loadedKey = nextDetail.requestedId || nextDetail.thread?.id || '';
+      }
+      renderHeader();
+      renderBody();
+    },
+
+    showStandaloneFile(artifact, state) {
+      stateRef = state;
+      standaloneFile = artifact;
+      renderedSignature = '';
+      renderHeader();
+      renderBody();
+    },
+
+    isShowingStandaloneFile() {
+      return Boolean(standaloneFile);
+    },
+
+    currentThreadId() {
+      return detail?.thread?.id || null;
+    },
+
+    closeStandaloneFile(state) {
+      if (!standaloneFile) return;
+      standaloneFile = null;
+      standaloneController?.abort();
+      stateRef = state;
+      renderedSignature = '';
+      renderHeader();
+      renderBody();
+    },
+
+    flush() {
+      flushStream();
+    },
+
+    sync(state) {
+      stateRef = state;
+      renderHeader();
+      renderBody();
+    },
+
+    appendOutput(workerId, runId, delta, { final = false, fullText = null, seq = null } = {}) {
+      if (detailSeq !== null && typeof seq === 'number' && seq <= detailSeq) return false;
+      if (!detail?.participants?.length) return false;
+      const targets = detail.participants.filter(p => p.workerId === workerId && (!runId || !p.runId || p.runId === runId));
+      if (!targets.length) return false;
+      for (const p of targets) {
+        if (fullText !== null) p.output = String(fullText);
+        else p.output = (p.output || '') + String(delta || '');
+      }
+      if (final) {
+        flushStream();
+        renderHeader();
+        renderBody();
+      } else if (stateRef?.tab === 'response' && !standaloneFile && !streamTimer) {
+        streamTimer = setTimeout(flushStream, 200);
+      }
+      return true;
+    },
+
+    appendToolEvent(event) {
+      if (detailSeq !== null && typeof event?.seq === 'number' && event.seq <= detailSeq) return false;
+      if (!detail?.participants?.length) return false;
+      const workerId = event.workerId || event.worker?.id;
+      const runId = event.runId || event.worker?.runId;
+      const targets = detail.participants.filter(p => p.workerId === workerId && (!runId || !p.runId || p.runId === runId));
+      if (!targets.length) return false;
+      for (const p of targets) {
+        p.events ??= [];
+        p.events.push(event);
+        p.toolCount = toolGroups(p.events).size;
+      }
+      renderHeader();
+      if (stateRef?.tab === 'tools' && !standaloneFile) renderBody();
+      return true;
+    },
+
+    syncParticipantSession(session, seq = null) {
+      if (detailSeq !== null && typeof seq === 'number' && seq <= detailSeq) return;
+      if (!detail || !session) return;
+      if (detail.thread?.id === session.id) {
+        Object.assign(detail.thread, {
+          status: session.status,
+          title: session.purpose || session.title || detail.thread.title,
+          provider: session.provider ?? detail.thread.provider,
+          model: session.model ?? detail.thread.model,
+          thinkingLevel: session.thinkingLevel ?? detail.thread.thinkingLevel,
+          error: session.error ?? detail.thread.error,
+          waitUntil: session.waitUntil ?? null,
+          endedAt: session.endedAt ?? detail.thread.endedAt,
+          tokens: session.tokens ?? detail.thread.tokens,
+        });
+      }
+      if (!detail.participants) return;
+      const idx = detail.participants.findIndex(p => p.id === session.id);
+      if (idx >= 0) {
+        const p = detail.participants[idx];
+        Object.assign(p, {
+          status: session.status,
+          title: session.purpose || session.title || p.title,
+          provider: session.provider ?? p.provider,
+          model: session.model ?? p.model,
+          thinkingLevel: session.thinkingLevel ?? p.thinkingLevel,
+          error: session.error ?? p.error,
+          waitUntil: session.waitUntil ?? null,
+          endedAt: session.endedAt ?? p.endedAt,
+          tokens: session.tokens ?? p.tokens,
+        });
+        if (!live.has(session.status) && !p.output && session.lastResponse) {
+          p.output = session.lastResponse;
+        }
+      } else if (session.parentId && detail.thread?.id === session.parentId) {
+        detail.participants.push({
+          ...session,
+          title: session.purpose || session.title || '',
+          role: session.kind === 'opinion' ? 'opinion' : 'task',
+          instruction: '',
+          output: session.lastResponse || '',
+          files: [],
+          interventions: [],
+          toolCount: 0,
+          events: [],
+        });
+      }
+    },
+
+    onArtifactEvent(artifact, runId) {
+      // 보고 있는 미리보기를 다른 파일로 바꾸지 않는다. 같은 id의 version이 바뀌었을 때만 다시 읽는다.
+      if (detail) {
+        const runIds = new Set([detail.thread?.runId, ...(detail.participants || []).map(p => p.runId)].filter(Boolean));
+        const list = detail.artifacts || (detail.artifacts = []);
+        const existingIdx = list.findIndex(a => a.id === artifact.id);
+        if (existingIdx >= 0) {
+          list[existingIdx] = artifact;
+        } else if (runId && runIds.has(runId)) {
+          list.unshift(artifact);
+        }
+        renderHeader();
+        if (stateRef?.tab === 'artifacts' && !standaloneFile) {
+          const listRoot = bodyEl.querySelector('.artifact-rows');
+          if (listRoot) renderArtifactListRows(listRoot);
+        }
+      }
+
+      if (inlineArtifact && inlineArtifact.id === artifact.id && inlineArtifact.version !== artifact.version) {
+        inlineArtifact = artifact;
+        if (stateRef?.tab === 'artifacts' && !standaloneFile) {
+          void selectInlineArtifact(artifact, { force: false, notifyServer: false });
+        } else {
+          inlineRenderedKey = '';
+        }
+      }
+
+      if (pinnedArtifact && pinnedArtifact.id === artifact.id && pinnedArtifact.version !== artifact.version) {
+        void setPinned(artifact, { force: false, notifyServer: false });
+      }
+
+      if (standaloneFile && standaloneFile.id === artifact.id && standaloneFile.version !== artifact.version) {
+        standaloneFile = artifact;
+        const box = bodyEl.querySelector('.preview-box');
+        if (box) void renderArtifactInto(box, artifact, { force: false, controllerRef: standaloneCtrlHolder });
+      }
+    },
+
+    tick(now = Date.now()) {
+      if (!detail || standaloneFile) return;
+      const p = activeParticipant();
+      if (p && (live.has(p.status) || (detail.participants || []).some(x => live.has(x.status)))) {
+        renderHeader(now);
+        if (stateRef?.tab === 'tools') {
+          const root = bodyEl.querySelector('.tools-tab-root');
+          if (root) updateRetryBanner(root, p, now);
+        }
+      }
+    },
+
+    dispose() {
+      if (streamTimer) clearTimeout(streamTimer);
+      inlineController?.abort();
+      pinnedController?.abort();
+      standaloneController?.abort();
+    },
+  };
+}

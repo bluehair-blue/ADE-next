@@ -1,0 +1,39 @@
+{
+  "extractedAt": "2026-11-02T07:20:17.238Z",
+  "reason": "User-requested ADE standalone extraction",
+  "originalFilesUnmodified": true,
+  "modules": [
+    {
+      "name": "ade-broker.mjs",
+      "originSha256": "2b4e3f4279bfbe4d5c10816a9140ac0d94a0881bfafc5e75961c55b31371a9dd",
+      "destination": "src/platform/ade-broker.mjs"
+    },
+    {
+      "name": "ade-connections.mjs",
+      "originSha256": "09ffc83551b8e0b60a3d991459536de396099ed7147b754c36879aeb77c95ede",
+      "destination": "src/platform/ade-connections.mjs"
+    },
+    {
+      "name": "preview-server.mjs",
+      "originSha256": "ff82947ee2c032523efef2d204a7b76513c0c93b53a75cf39b2be12520aa9a3d",
+      "destination": "src/platform/preview-server.mjs"
+    },
+    {
+      "name": "ade-tools.mjs",
+      "originSha256": "0ba99ae93f65ecb8b5015552f3ed62bd6c0e5f8bbc791dafb3fde58fa3157c9c",
+      "destination": "src/platform/ade-tools.mjs"
+    },
+    {
+      "name": "ade-mcp.mjs",
+      "originSha256": "99cfa48ae1cb6135e661f2b1c5a27c6d47347b5ac5535e52f3c3c8365081aa00",
+      "destination": "src/platform/ade-mcp.mjs"
+    }
+  ],
+  "changes": [
+    "Normal declared npm imports",
+    "ADE-owned MCP config and IPC environment names",
+    "ADE control URL mapping",
+    "No legacy prompt injection"
+  ],
+  "runtimeDependencyOnOriginal": false
+}

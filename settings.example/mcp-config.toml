@@ -1,0 +1,22 @@
+# settings/mcp-config.toml로 복사하면 ADE가 런타임 폴더의 것 대신 이 파일을 읽는다.
+# 파일이 없거나 서버 절이 없으면 MCP 서버 0개로 돈다.
+# 서버마다 [mcp_servers.이름] 절을 하나 둔다. 아래는 예시이므로 주석(#)을 풀어 고쳐 쓴다.
+
+# 명령으로 띄우는 서버
+# [mcp_servers.files]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "C:/Users/me/Documents"]
+# env = { EXAMPLE_OPTION = "value" }     # 서버에 넘길 값
+# env_vars = ["PATH"]                    # 이 PC의 환경변수에서 그대로 넘길 이름
+# startup_timeout_sec = 60               # 켜지기를 기다리는 시간(기본 60초)
+# tool_timeout_sec = 120                 # 도구 호출 한 번의 제한(없으면 제한 없음)
+# enabled_tools = ["read_text_file"]     # 쓰게 할 도구만 고를 때
+# disabled_tools = ["write_file"]        # 막을 도구
+# enabled = false                        # 잠시 끌 때
+
+# 주소로 붙는 서버
+# [mcp_servers.remote]
+# url = "https://example.com/mcp"
+# bearer_token_env_var = "REMOTE_MCP_TOKEN"            # 토큰 값은 settings/.env에 둔다
+# http_headers = { "X-Client" = "ade" }
+# env_http_headers = { "X-Api-Key" = "REMOTE_API_KEY" } # 머리글 값을 환경변수에서 읽는다

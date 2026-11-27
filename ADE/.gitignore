@@ -1,0 +1,12 @@
+node_modules/
+.env
+work/
+outputs/
+*.log
+native/**/bin/
+native/**/obj/
+
+node_modules.*/
+.triadflow/
+workspaces/
+.wrangler/

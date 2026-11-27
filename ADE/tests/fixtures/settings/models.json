@@ -1,0 +1,24 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "github-copilot": {
+      "models": [
+        {
+          "id": "claude-opus-4.8-fast",
+          "name": "Claude Opus 4.8 (fast mode)",
+          "api": "anthropic-messages",
+          "baseUrl": "https://api.individual.githubcopilot.com",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "cost": { "input": 10, "output": 50, "cacheRead": 1, "cacheWrite": 12.5 },
+          "contextWindow": 1000000,
+          "maxTokens": 64000,
+          "headers": { "User-Agent": "GitHubCopilotChat/0.35.0", "Editor-Version": "vscode/1.107.0", "Editor-Plugin-Version": "copilot-chat/0.35.0", "Copilot-Integration-Id": "vscode-chat" },
+          "thinkingLevelMap": { "xhigh": "xhigh", "max": "max", "minimal": "low" },
+          "compat": { "forceAdaptiveThinking": true, "supportsTemperature": false, "supportsMidConvoSystemMessages": true },
+          "inputLimits": { "images": { "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 } } }
+        }
+      ]
+    }
+  }
+}

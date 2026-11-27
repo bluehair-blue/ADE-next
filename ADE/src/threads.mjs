@@ -1,0 +1,409 @@
+// 지시(Thread)와 거기 딸린 협의 의견·보조 작업, 저장된 대화 파일을 한 곳에서 다룬다.
+// 실행 기록 이벤트를 받아 세션을 만들고 고치며, 바뀔 때마다 session 이벤트를 내보낸다.
+// 기록(지시, 응답, 도구 실행의 순서)은 복사하지 않는다. 세션의 workerId와 runId로 실행 기록에서 찾는다.
+import fs from 'node:fs';
+import {createReadStream} from 'node:fs';
+import path from 'node:path';
+import {activeTaskStates,conversationKey,readConversationHeader} from './state-db.mjs';
+
+
+export const SESSION_KINDS=['instruction','opinion','task'];
+export const SESSION_STATUSES=['running','waiting','completed','failed','cancelled'];
+const ATTENTION=['high','normal','low'];
+const live=new Set(['running','waiting']);
+const flat=value=>String(value??'').replace(/\s+/g,' ').trim();
+const cut=(value,limit)=>{const chars=[...value];return chars.length>limit?chars.slice(0,limit-1).join('')+'…':value;};
+const tail=(value,limit)=>{const chars=[...String(value??'')];return chars.length>limit?'…'+chars.slice(-limit+1).join(''):chars.join('');};
+// 끝난 세션의 한 줄 미리보기: 응답의 첫 줄(제목·목록 기호는 뗀다).
+const headline=value=>cut(flat((String(value??'').split(/\r?\n/).find(row=>row.replace(/^[\s#>*\-`]+/,'').trim())??'').replace(/^[\s#>*\-]+/,'')),200);
+
+/** 지시 원문에서 임시 목적을 만든다: 사용자가 덧붙인 설명을 빼고, 첫 줄의 첫 문장. */
+export function purposeFrom(text,limit=120){
+ const body=String(text??'').split('\n\n[사용자 추가 설명]')[0];
+ const line=flat(body.split(/\r?\n/).find(row=>row.trim())??'');
+ const sentence=line.match(/^.+?[.!?。](?=\s|$)/)?.[0]??line;
+ return cut(sentence,limit);
+}
+
+// 작업과 워커의 상태를 세션의 다섯 상태로 옮긴다. 중단(interrupted)은 실패로 본다.
+export function sessionStatus(status,{waiting=false}={}){
+ if(status==='completed'||status==='exited_ok')return 'completed';
+ if(status==='cancelled')return 'cancelled';
+ if(['failed','error','interrupted','not_configured'].includes(status))return 'failed';
+ return waiting?'waiting':'running';
+}
+const conversationOf=file=>{const conversationId=conversationKey(file);return conversationId?{conversationId}:{};};
+const waitingOperation=worker=>[worker?.pacing,worker?.retry].find(operation=>operation?.status==='waiting'&&!operation.standalone);
+
+export class Sessions{
+ constructor({store,keepEnded=100,responseChars=600}){
+  Object.assign(this,{store,keepEnded,responseChars});store.sessions??=[];this.byId=new Map(store.sessions.map(session=>[session.id,session]));
+  // 서버를 다시 켰을 때 돌고 있던 세션은 끝난 작업·워커의 상태를 따른다. 다시 실행하지 않는다.
+  for(const session of store.sessions){
+   if(!live.has(session.status))continue;
+   const task=session.taskId?this.task(session.taskId):null,worker=this.worker(session.workerId);
+   let status=sessionStatus(task?task.status:worker?.status??'interrupted');if(live.has(status))status='failed';
+   Object.assign(session,{status,endedAt:task?.finishedAt||new Date().toISOString(),seq:(session.seq||0)+1,updatedAt:new Date().toISOString()});
+   if(status==='failed')session.error=session.error||flat(task?.error||worker?.error)||'앱 실행이 중단되었습니다. 기존 결과는 보존됩니다.';
+   delete session.waitUntil;this.save(session);
+  }
+  this.listener=event=>{try{this.onEvent(event);}catch(error){store.debug?.write('sessions.error',{error,eventType:event?.type},{level:'error'});if(store.txDepth)throw error;}};store.on('event',this.listener);
+  this.onRollback=()=>{this.byId=new Map((this.store.sessions||[]).map(session=>[session.id,session]));};store.on('rollback',this.onRollback);
+ }
+ worker(id){return this.store.state.workers?.find(worker=>worker.id===id);}
+ task(id){try{return this.store.task?this.store.task(id):this.store.state.tasks?.find(task=>task.id===id);}catch{return undefined;}}
+ save(session){try{this.store.saveSessions?.(session);}catch(error){this.store.debug?.write('sessions.save_failed',{error},{level:'error'});if(this.store.txDepth)throw error;}}
+ list({projectId,active=false}={}){return this.store.sessions.filter(session=>(!projectId||session.projectId===projectId)&&(!active||live.has(session.status))).map(session=>structuredClone(session));}
+ get(id){const session=this.byId.get(id);return session?structuredClone(session):undefined;}
+ runId(workerId,runId){return `run:${workerId}:${runId}`;}
+
+ // 값이 실제로 바뀌었을 때만 저장하고 이벤트를 내보낸다. session 이벤트에는 workerId를 최상위에 두지 않는다
+ // (실행 기록을 실행 단위로 묶는 화면 코드가 세션 이벤트를 실행의 일부로 읽지 않게 하기 위해서다).
+ apply(id,changes,create,change){
+  let session=this.byId.get(id),created=false;
+  if(!session){if(!create)return undefined;session={id,kind:'task',projectId:null,workerId:null,runId:null,parentId:null,purpose:'',purposeSource:'none',attention:'normal',status:'running',provider:null,model:null,thinkingLevel:null,lastResponse:'',error:null,startedAt:new Date().toISOString(),endedAt:null,seq:0,...create};this.byId.set(id,session);this.store.sessions.push(session);created=true;}
+  const before=JSON.stringify(session);
+  for(const [key,value] of Object.entries(changes))if(value!==undefined)session[key]=value;
+  if(!ATTENTION.includes(session.attention))session.attention='normal';
+  if(live.has(session.status))session.endedAt=null;else{session.endedAt||=new Date().toISOString();session.waitUntil=null;}
+  if(session.waitUntil==null)delete session.waitUntil;
+  if(!created&&JSON.stringify(session)===before)return session;
+  session.seq++;session.updatedAt=new Date().toISOString();this.trim();this.save(session);
+  this.store.event('session',{projectId:session.projectId,change:change||(created?'created':live.has(session.status)?'updated':'ended'),session:structuredClone(session)});
+  return session;
+ }
+ // 메모리에는 끝난 세션의 최근 것만 남긴다(저장소에는 모두 있다). 진행 중인 보조 작업이 달린 지시는 지우지 않는다.
+ trim(){const ended=this.store.sessions.filter(session=>!live.has(session.status));if(ended.length<=this.keepEnded)return;const parents=new Set(this.store.sessions.filter(session=>live.has(session.status)).map(session=>session.parentId));
+  const drop=new Set(ended.filter(session=>!parents.has(session.id)).sort((a,b)=>String(a.endedAt).localeCompare(String(b.endedAt))).slice(0,ended.length-this.keepEnded).map(session=>session.id));
+  if(!drop.size)return;this.store.sessions=this.store.sessions.filter(session=>!drop.has(session.id));for(const id of drop)this.byId.delete(id);}
+
+
+ // 디렉터의 지시 세션. 워커가 보낸 값으로 모델을 채우고, 아직 없으면 만든다.
+ instruction(workerId,runId,changes={}){const worker=this.worker(workerId);if(!worker||!runId)return undefined;
+  return this.apply(this.runId(workerId,runId),changes,{kind:worker.role==='main'?'instruction':'task',projectId:worker.projectId,workerId,runId,provider:worker.provider??null,model:worker.model??null,thinkingLevel:worker.thinkingLevel||'medium',...(worker.surfaceId?{surfaceId:worker.surfaceId}:{}),...conversationOf(worker.sessionFile)});}
+
+ onEvent(event){
+  if(!event||event.type==='session')return;
+  // task_status는 상태만 싣고 온다. 제목, 지시, 모델, 상위 실행은 저장된 작업에서 읽는다.
+  if(event.type==='task_status'&&event.task){const task=this.task(event.task.id);return task?this.onTask(task):undefined;}
+  const workerId=event.workerId||event.worker?.id,worker=this.worker(workerId);if(!worker)return;
+  if(event.type==='worker_status')return this.onWorker(worker);
+  // 모델 응답마다 오는 사용량을 그 세션의 토큰 수에 더한다. 팝업의 기록 탭이 걸린 시간과 함께 보여 준다.
+  if(event.type==='usage'){const used=Number(event.usage?.input??event.usage?.inputTokens??event.usage?.input_tokens??0)+Number(event.usage?.output??event.usage?.outputTokens??event.usage?.output_tokens??0),target=this.store.sessions.find(item=>item.workerId===workerId&&item.runId===(event.runId||worker.runId)&&live.has(item.status));if(target&&used>0)this.apply(target.id,{tokens:(target.tokens||0)+used});return;}
+  // 위임받은 워커의 실행은 작업(task_status)에서 세션이 된다. 여기서는 지시와 손으로 시작한 실행만 다룬다.
+  const runId=event.runId||worker.runId;if(!runId||event.taskId||worker.taskId&&worker.runId===runId)return;
+  if(event.type==='user_message'){const session=this.instruction(workerId,runId,{status:'running'});if(session&&session.purposeSource!=='director')this.apply(session.id,{purpose:purposeFrom(event.text??event.message),purposeSource:'instruction'});return;}
+  if(event.type==='run_started')return this.instruction(workerId,runId,{status:'running',error:null,...(event.provider?{provider:event.provider}:{}),...(event.model?{model:event.model}:{})});
+  // 끝날 때 오는 대화 파일이 그 지시의 대화를 확정한다(/new와 /resume으로 도중에 바뀔 수 있다).
+  if(event.type==='run_finished')return this.instruction(workerId,runId,{status:'completed',lastResponse:tail(event.text??worker.output,this.responseChars),summary:headline(event.text??worker.output),error:null,...conversationOf(event.sessionFile)});
+  if(event.type==='run_failed')return this.instruction(workerId,runId,{status:'failed',error:flat(event.error)||'실행 실패',...(event.text?{lastResponse:tail(event.text,this.responseChars)}:{}),...conversationOf(event.sessionFile)});
+  if(event.type==='cancelled')return this.instruction(workerId,runId,{status:'cancelled',...conversationOf(event.sessionFile)});
+  // 디렉터가 정한 목적이 임시 목적을 대신한다.
+  if(event.type==='purpose'&&flat(event.purpose))return this.instruction(workerId,runId,{purpose:cut(flat(event.purpose),200),purposeSource:'director'});
+  if(event.type==='triad')return this.onTriad(workerId,runId,event);
+ }
+ onTriad(workerId,runId,event){
+  const session=this.instruction(workerId,runId);if(!session)return;const previous=session.consultation?.id===event.triadId?session.consultation:{id:event.triadId,round:0,opinions:0,decided:false};
+  const consultation={...previous,phase:event.phase,...(Number.isInteger(event.round)?{round:Math.max(previous.round,event.round)}:{}),...(event.phase==='agenda'?{agenda:flat(event.agenda)}:{}),...(event.phase==='round_finished'?{opinions:previous.opinions+(event.opinions?.filter(opinion=>opinion.status==='completed').length??0)}:{}),...(event.phase==='decided'?{decided:true,decision:cut(flat(event.decision),300)}:{})};
+  this.apply(session.id,{consultation});
+  // 안건은 Pi 콘솔에서 따로 전송되므로 의견 작업보다 늦게 도착할 수 있다. 이미 만들어진 의견 세션의 목적도 안건으로 맞춘다.
+  if(event.phase==='agenda'&&consultation.agenda)for(const child of this.store.sessions.filter(item=>item.parentId===session.id&&item.kind==='opinion'&&(!item.triad?.id||item.triad.id===event.triadId)))this.apply(child.id,{purpose:cut(consultation.agenda,200),purposeSource:'agenda'});
+ }
+ onTask(task){
+  const worker=this.worker(task.workerId),owner=this.worker(task.ownerId),parentRun=task.parentRunId||null;
+  // 상위 지시: 작업에 기록된 디렉터의 실행. 기록이 없는 과거 작업은 상위 없이 둔다.
+  // 지금 도는 지시의 세션이 아직 없으면 만든다. 이미 끝나 정리된 지시는 다시 만들지 않고 ID만 남긴다.
+  const parentId=parentRun&&owner?this.runId(owner.id,parentRun):null,opinion=task.kind==='opinion';
+  const parent=parentId?this.byId.get(parentId)??(owner.runId===parentRun?this.instruction(owner.id,parentRun):undefined):undefined;
+  const parentConversationId=task.conversationId||(owner?.sessionFile?conversationKey(owner.sessionFile):undefined)||(owner&&task.parentSession&&this.store.root?conversationKey(path.join(this.store.root,'pi',owner.id,'sessions',task.parentSession)):undefined);
+  // 의견의 목적은 그 협의의 안건이다. 안건이 아직 도착하지 않았으면 작업 제목을 쓴다.
+  const agenda=opinion&&parent?.consultation?.agenda&&(!task.triad?.id||parent.consultation.id===task.triad.id)?parent.consultation.agenda:'';
+  this.apply('task:'+task.id,{
+   purpose:cut(flat(agenda||task.title||task.instruction),200),purposeSource:agenda?'agenda':'title',
+   attention:task.attention||'normal',status:sessionStatus(task.status,{waiting:!!waitingOperation(worker)}),waitUntil:waitingOperation(worker)?.nextAttemptAt??null,
+   runId:task.runId||null,provider:task.provider||worker?.provider||null,model:task.model||worker?.model||null,thinkingLevel:task.thinkingLevel||worker?.thinkingLevel||'medium',
+   ...(task.output?{lastResponse:tail(task.output,this.responseChars),summary:headline(task.output)}:{}),error:task.error?flat(task.error):null,...(task.finishedAt?{endedAt:task.finishedAt}:{}),...conversationOf(worker?.sessionFile),...(parentConversationId?{parentConversationId}:{}),
+  },{kind:opinion?'opinion':'task',projectId:task.projectId,workerId:task.workerId,taskId:task.id,parentId,title:flat(task.title),startedAt:task.createdAt||new Date().toISOString(),...(task.triad?{triad:task.triad}:{}),...(parentConversationId?{parentConversationId}:{})});
+ }
+ // 재시도나 호출 간격을 기다리는 동안은 "대기"로 보인다.
+ onWorker(worker){
+  if(!worker.runId)return;const waiting=waitingOperation(worker);
+  const session=this.store.sessions.find(item=>item.workerId===worker.id&&item.runId===worker.runId&&live.has(item.status));
+  if(!session)return;
+  // 위임받은 워커의 끝은 작업 상태가 알려 준다. 지시는 워커가 실패·중지·중단되면 여기서 끝낸다.
+  if(!worker.taskId&&['failed','cancelled','interrupted'].includes(worker.status))return this.apply(session.id,{status:sessionStatus(worker.status),...(worker.status==='cancelled'?{}:{error:flat(worker.error)||'실행이 중단되었습니다.'})});
+  this.apply(session.id,{status:waiting?'waiting':'running',waitUntil:waiting?.nextAttemptAt??null});
+ }
+ close(){this.store.off('event',this.listener);this.store.off('rollback',this.onRollback);}
+}
+
+const liveWorker=new Set([...activeTaskStates,'waiting_tool']);
+const stamp=value=>{const at=Date.parse(value);return Number.isFinite(at)?at:0;};
+const textOf=m=>typeof m.content==='string'?m.content:(Array.isArray(m.content)?m.content:[]).filter(p=>p?.type==='text').map(p=>p.text).join('\n');
+const UNTITLED='제목 없는 세션';
+const PI_CHECK_INTERVAL_MS=1500;
+
+/** 저장된 대화(Pi·ADE 워커의 JSONL)와 지시 목록. 파일 경로는 등록할 때 저장소에 적고, 조회 때는 그 파일만 확인한다. */
+export function conversationLibrary(runtime,db){
+ const pending=new Set(),seenFiles=new Set(),piDirStamps=new Map();let walked=false,lastPiCheckAt=0;
+ if(db.setting('seen_since')===null)db.setSetting('seen_since',Date.now());
+ const since=()=>db.setting('seen_since');
+ const seenAt=id=>Math.max(since(),db.readMark(id)?.opened_at||0);
+ function register(file,workers,known){
+  const key=conversationKey(file);if(!key)return null;
+  let stat;try{stat=fs.statSync(file);}catch(error){if(error.code==='ENOENT')return null;throw error;}
+  if(!stat.isFile())return null;
+  const prior=known.get(key),resolved=path.resolve(file);
+  if(prior&&prior.size===stat.size&&prior.mtime===stat.mtimeMs&&prior.transcript_path===resolved)return prior;
+  const header=!prior||prior.title===UNTITLED?readConversationHeader(file):{sessionId:prior.native_session_id,cwd:prior.cwd,title:prior.title,began:prior.started_at};
+  if(!header)return null;
+  const [store,owner]=resolved.split(path.sep).slice(-4),worker=workers.find(item=>item.id===owner);
+  const row={id:key,store,owner,projectId:worker?.projectId,sessionId:header.sessionId,file:resolved,provider:worker?.provider,cwd:header.cwd,title:header.title,size:stat.size,mtime:stat.mtimeMs,started:Number.isFinite(header.began)?header.began:Math.min(stat.birthtimeMs||stat.mtimeMs,stat.mtimeMs),updated:stat.mtimeMs};
+  db.putConversation(row);
+  const saved={id:key,store,owner,project_id:row.projectId??null,native_session_id:row.sessionId,transcript_path:resolved,provider:row.provider??null,cwd:row.cwd??null,title:row.title,size:row.size,mtime:row.mtime,started_at:row.started,updated_at:row.updated};known.set(key,saved);return saved;
+ }
+ // 서버가 꺼진 사이에 생긴 파일을 찾는 전체 훑기는 처음 한 번과, 모르는 키를 요청받았을 때만 한다.
+ function walk(workers,known){
+  for(const store of ['pi','workers']){
+   const base=path.join(runtime,store);let owners;try{owners=fs.readdirSync(base,{withFileTypes:true});}catch(error){if(error.code==='ENOENT')continue;throw error;}
+   for(const owner of owners){
+    if(!owner.isDirectory())continue;const dir=path.join(base,owner.name,'sessions');
+    let entries;try{if(!fs.lstatSync(dir).isDirectory())continue;entries=fs.readdirSync(dir,{withFileTypes:true});}catch(error){if(error.code==='ENOENT')continue;throw error;}
+    for(const entry of entries)if(entry.isFile()&&entry.name.endsWith('.jsonl')){const fullPath=path.join(dir,entry.name);seenFiles.add(fullPath);if(!register(fullPath,workers,known))pending.add(fullPath);}
+   }
+  }
+ }
+ function mapConversation(current,projects,workers,updated=current.updated_at??current.mtime){
+  const matches=projects.filter(p=>p.path&&current.cwd&&path.resolve(p.path).localeCompare(path.resolve(current.cwd),undefined,{sensitivity:'accent'})===0);
+  const matchedProjectId=matches.length===1?matches[0].id:null,projectId=matchedProjectId??workers.find(w=>w.id===current.owner)?.projectId;
+  return {key:current.id,sessionId:current.native_session_id,matchedProjectId,projectId:projects.some(p=>p.id===projectId)?projectId:null,source:current.store==='pi'?'Pi':'ADE',title:current.title,updated,file:current.transcript_path,owner:current.owner,started:current.started_at};
+ }
+ function walkPiChangedDirs(workers,known){
+  const base=path.join(runtime,'pi');let owners;try{owners=fs.readdirSync(base,{withFileTypes:true});}catch(error){if(error.code==='ENOENT')return;throw error;}
+  for(const owner of owners){
+   if(!owner.isDirectory())continue;const dir=path.join(base,owner.name,'sessions');
+   let stat;try{stat=fs.lstatSync(dir);if(!stat.isDirectory())continue;}catch(error){if(error.code==='ENOENT')continue;throw error;}
+   if(piDirStamps.get(dir)===stat.mtimeMs)continue;
+   piDirStamps.set(dir,stat.mtimeMs);
+   for(const entry of fs.readdirSync(dir,{withFileTypes:true}))if(entry.isFile()&&entry.name.endsWith('.jsonl')){const fullPath=path.join(dir,entry.name);seenFiles.add(fullPath);if(!register(fullPath,workers,known))pending.add(fullPath);}
+  }
+ }
+ function syncPending(workers,known){
+  for(const worker of workers)if(worker.sessionFile)pending.add(worker.sessionFile);
+  for(const file of [...pending]){
+   const key=conversationKey(file);if(!key){pending.delete(file);seenFiles.delete(file);continue;}
+   if(!fs.existsSync(file)){if(seenFiles.has(file)){pending.delete(file);seenFiles.delete(file);}continue;}
+   seenFiles.add(file);
+   if(!known.has(key)){const saved=db.conversation(key);if(saved)known.set(key,saved);}
+   if(register(file,workers,known)){pending.delete(file);seenFiles.delete(file);}
+  }
+  while(pending.size>500){const oldest=pending.values().next().value;pending.delete(oldest);seenFiles.delete(oldest);}
+ }
+ function refreshOneConversation(conv,workers){
+  if(!conv?.transcript_path)return conv;
+  const known=new Map([[conv.id,conv]]);
+  return register(conv.transcript_path,workers,known)||conv;
+ }
+ function scan(projects,workers,{full=false,store=null,checkFiles=true}={}){
+  const now=Date.now(),duePiCheck=!checkFiles&&store==='pi'&&now-lastPiCheckAt>=PI_CHECK_INTERVAL_MS;
+  const shouldStat=checkFiles||full||duePiCheck;
+  const needAll=!walked||full||!store,known=new Map(db.conversations(needAll?{}:{store}).map(row=>[row.id,row]));
+  if(!walked||full){walked=true;walk(workers,known);walkPiChangedDirs(workers,known);if(store==='pi'||!store)lastPiCheckAt=now;}
+  else if(store==='pi'){walkPiChangedDirs(workers,known);if(duePiCheck)lastPiCheckAt=now;}
+  syncPending(workers,known);
+  const items=[];
+  for(const row of [...known.values()]){
+   if(store&&row.store!==store)continue;
+   let current=row,updated=row.updated_at??row.mtime;
+   if(shouldStat){
+    let stat;try{stat=fs.statSync(row.transcript_path);}catch(error){if(error.code==='ENOENT'){if(full||duePiCheck)db.deleteConversation(row.id);continue;}throw error;}
+    current=stat.size===row.size&&stat.mtimeMs===row.mtime?row:register(row.transcript_path,workers,known)||row;
+    updated=stat.mtimeMs;
+   }
+   items.push(mapConversation(current,projects,workers,updated));
+  }
+  return items.sort((a,b)=>b.updated-a.updated||a.key.localeCompare(b.key));
+ }
+ async function readMessages(file,offset=0,{limitMessages=30,limitChars=64000}={}){
+  if(!Number.isSafeInteger(offset)||offset<0)throw Error('잘못된 기록 위치입니다.');
+  // 줄 경계로 나눠 읽어 진행 중인 큰 세션도 파일 전체를 올리지 않는다.
+  const messages=[],stream=createReadStream(file,{start:offset}),end=fs.statSync(file).size;
+  let parts=[],cursor=offset,chars=0;
+  try{for await(const chunk of stream){
+   let pos=0,nl;
+   while((nl=chunk.indexOf(10,pos))!==-1){
+    parts.push(chunk.subarray(pos,nl));const bytes=parts.length===1?parts[0]:Buffer.concat(parts);parts=[];
+    cursor+=bytes.length+1;pos=nl+1;
+    let r;try{r=JSON.parse(bytes.toString());}catch{continue;}
+    if(r.type==='message'&&['user','assistant'].includes(r.message?.role)){const text=textOf(r.message);if(text){messages.push({role:r.message.role,text,at:r.timestamp});chars+=text.length;}}
+    if(messages.length>=limitMessages||chars>=limitChars)return {messages,next:cursor<end?cursor:null};
+   }
+   if(pos<chunk.length)parts.push(chunk.subarray(pos));
+  }
+  if(parts.length){try{const r=JSON.parse(Buffer.concat(parts).toString());if(r.type==='message'&&['user','assistant'].includes(r.message?.role)){const text=textOf(r.message);if(text)messages.push({role:r.message.role,text,at:r.timestamp});}}catch{/* 쓰는 중인 마지막 줄 */}}
+  }finally{stream.destroy();}
+  return {messages,next:null};
+ }
+ async function readTranscriptTail(file,{maxMessages=2000,maxChars=1000000}={}){
+  // 대화 전문에서 사용자·어시스턴트 메시지만 추려 전체 건수를 세고, 너무 길면 최신 꼬리 구간을 유지해 마지막 응답이 잘리지 않게 한다.
+  const messages=[],stream=createReadStream(file);
+  let parts=[],chars=0,totalMessages=0;
+  const push=r=>{
+   if(r?.type!=='message'||!['user','assistant'].includes(r.message?.role))return;
+   const text=textOf(r.message);if(!text)return;
+   totalMessages++;messages.push({role:r.message.role,text,at:r.timestamp});chars+=text.length;
+   while(messages.length>1&&(messages.length>maxMessages||chars>maxChars)){const dropped=messages.shift();chars-=dropped.text.length;}
+  };
+  try{for await(const chunk of stream){
+   let pos=0,nl;
+   while((nl=chunk.indexOf(10,pos))!==-1){
+    parts.push(chunk.subarray(pos,nl));const bytes=parts.length===1?parts[0]:Buffer.concat(parts);parts=[];pos=nl+1;
+    let r;try{r=JSON.parse(bytes.toString());}catch{continue;}
+    push(r);
+   }
+   if(pos<chunk.length)parts.push(chunk.subarray(pos));
+  }
+  if(parts.length){try{push(JSON.parse(Buffer.concat(parts).toString()));}catch{/* 쓰는 중인 마지막 줄 */}}
+  }finally{stream.destroy();}
+  return {messages,totalMessages,truncatedMessages:totalMessages>messages.length};
+ }
+ // 메인 대화와 보조 작업은 기록된 대화 키나 대화 파일 이름으로만 잇는다. 근거가 없는 예전 작업은 잇지 않는다.
+ function tree(items,workSessions,tasks,workers){
+  const byKey=new Map(items.map(item=>[item.key,item])),mains=new Map(),latest=new Map(),used=new Set();
+  for(const item of items)if(item.source==='Pi'){if(!mains.has(item.owner))mains.set(item.owner,[]);mains.get(item.owner).push(item);}
+  for(const item of items){const id=item.source+'/'+item.owner;if(!latest.has(id)||latest.get(id).updated<item.updated)latest.set(id,item);}
+  const extra=new Map(items.map(item=>[item.key,{purposes:[],children:[]}]));
+  for(const s of workSessions)if(s.kind==='instruction'&&s.purpose&&s.conversationId&&extra.has(s.conversationId))extra.get(s.conversationId).purposes.push({runId:s.runId,purpose:s.purpose,startedAt:s.startedAt});
+  const parentOf=t=>{const direct=t.conversationId&&byKey.get(t.conversationId);if(direct?.source==='Pi')return direct;return t.parentSession?mains.get(t.ownerId)?.find(item=>path.basename(item.file)===t.parentSession):undefined;};
+  for(const t of tasks){
+   const main=parentOf(t);if(!main)continue;used.add(t.workerId);
+   const ended=!activeTaskStates.includes(t.status),at=stamp(t.finishedAt||t.updatedAt||t.createdAt),own=extra.get(main.key);
+   own.children.push({id:t.id,kind:t.kind==='opinion'?'opinion':'task',title:t.title||'',status:t.status,provider:t.provider||workers.find(w=>w.id===t.workerId)?.provider,model:t.model,thinkingLevel:t.thinkingLevel,workerId:t.workerId,projectId:t.projectId,parentRunId:t.parentRunId||null,
+    purpose:t.parentRunId?own.purposes.find(p=>p.runId===t.parentRunId)?.purpose:undefined,createdAt:t.createdAt,updatedAt:t.updatedAt,finishedAt:t.finishedAt,error:typeof t.error==='string'?t.error:undefined,unread:ended&&at>seenAt('task:'+t.id)});
+  }
+  return items.map(item=>{
+   const worker=workers.find(w=>w.id===item.owner),current=worker?.sessionFile?path.resolve(worker.sessionFile).toLowerCase()===path.resolve(item.file).toLowerCase():latest.get(item.source+'/'+item.owner)===item;
+   const running=!!worker&&liveWorker.has(worker.status)&&current,base={role:item.source==='Pi'?'main':'sub',live:running,unread:!running&&item.updated>seenAt(item.key)};
+   if(base.role==='sub')return {...base,orphan:!used.has(item.owner)};
+   const own=extra.get(item.key);
+   return {...base,purposes:own.purposes.sort((a,b)=>stamp(a.startedAt)-stamp(b.startedAt)),children:own.children.sort((a,b)=>stamp(a.createdAt)-stamp(b.createdAt))};
+  });
+ }
+ // 보조 워커의 대화에는 그 작업의 목적을 붙인다. 디렉터의 대화는 지시가 여럿이므로 첫 지시를 제목으로 둔다.
+ const purposeOf=(item,workSessions)=>item.source==='ADE'?workSessions.filter(s=>s.conversationId===item.key&&s.kind!=='instruction'&&s.purpose).sort((a,b)=>String(b.startedAt).localeCompare(String(a.startedAt)))[0]?.purpose:undefined;
+ const rowView=(row,counts,seen)=>({id:row.id,kind:row.kind,workerId:row.worker_id,runId:row.run_id,taskId:row.task_id,projectId:row.project_id,conversationId:row.conversation_id,title:row.purpose||'',status:row.status,provider:row.provider,model:row.model,thinkingLevel:row.thinking_level,error:row.error,...(row.wait_until?{waitUntil:row.wait_until}:{}),startedAt:row.started_at,endedAt:row.ended_at,updatedAt:row.updated_at,unread:!live.has(row.status)&&stamp(row.ended_at||row.updated_at)>seen(row.id),artifacts:counts.get(row.run_id)||0});
+ function assembleRunThread(row,kidRows,counts,seen){
+  const kids=kidRows.map(kid=>rowView(kid,counts,seen)).sort((a,b)=>stamp(a.startedAt)-stamp(b.startedAt)),own=rowView(row,counts,seen);
+  return {...own,conversationKey:row.conversation_id,children:kids,opinions:kids.filter(kid=>kid.kind==='opinion').length,tasks:kids.filter(kid=>kid.kind!=='opinion').length,artifacts:own.artifacts+kids.reduce((sum,kid)=>sum+kid.artifacts,0),unread:own.unread||kids.some(kid=>kid.unread),hasFailure:row.status==='failed'||kids.some(kid=>kid.status==='failed')};
+ }
+ function assembleConversationThread(item,kidRows,counts,seen){
+  const kids=kidRows.map(kid=>rowView(kid,counts,seen)).sort((a,b)=>stamp(a.startedAt)-stamp(b.startedAt)),ownUnread=item.updated>seen(item.key);
+  return {id:item.key,kind:'conversation',conversationKey:item.key,workerId:item.owner,projectId:item.projectId,title:item.title,status:'completed',startedAt:new Date(item.started||item.updated).toISOString(),endedAt:new Date(item.updated).toISOString(),updatedAt:new Date(item.updated).toISOString(),unread:ownUnread||kids.some(kid=>kid.unread),children:kids,opinions:kids.filter(kid=>kid.kind==='opinion').length,tasks:kids.filter(kid=>kid.kind!=='opinion').length,artifacts:kids.reduce((sum,kid)=>sum+kid.artifacts,0),hasFailure:kids.some(kid=>kid.status==='failed')};
+ }
+ function threadRows(projects,workers,{project}={}){
+  const rows=db.threadRows({projectId:project}),items=scan(projects,workers,{store:'pi',checkFiles:false}),counts=db.artifactCounts({projectId:project}),marks=db.readMarks(),from=since();
+  const seen=id=>Math.max(from,marks.get(id)||0),children=new Map(),convChildren=new Map(),linked=db.linkedConversationIds(),piByKey=new Map(items.map(item=>[item.key,item]));
+  for(const row of rows)if(row.kind==='instruction'&&row.conversation_id)linked.add(row.conversation_id);
+  const ids=new Set(rows.map(row=>row.id));
+  for(const row of rows){
+   if(row.parent_id&&ids.has(row.parent_id)){if(!children.has(row.parent_id))children.set(row.parent_id,[]);children.get(row.parent_id).push(row);}
+   else if(row.kind!=='instruction'&&row.parent_conversation_id&&!linked.has(row.parent_conversation_id)&&piByKey.has(row.parent_conversation_id)){if(!convChildren.has(row.parent_conversation_id))convChildren.set(row.parent_conversation_id,[]);convChildren.get(row.parent_conversation_id).push(row);}
+  }
+  const threads=[];
+  for(const row of rows){
+   if(row.kind!=='instruction'&&((row.parent_id&&ids.has(row.parent_id))||(row.parent_conversation_id&&convChildren.has(row.parent_conversation_id))))continue;
+   const thread=assembleRunThread(row,children.get(row.id)||[],counts,seen);
+   if(!project||thread.projectId===project)threads.push(thread);
+  }
+  // 지시 기록이 없는 예전 Pi 대화만 대화 단위의 한 행으로 보인다(거기서 나간 옛 보조 작업이 있으면 함께 묶는다).
+  for(const item of items)if(!linked.has(item.key)&&(!project||item.projectId===project))threads.push(assembleConversationThread(item,convChildren.get(item.key)||[],counts,seen));
+  return threads.sort((a,b)=>stamp(b.startedAt)-stamp(a.startedAt)||a.id.localeCompare(b.id));
+ }
+ function resolveOnce(id,projects,workers){
+  const from=since();
+  let row=db.runRow(id);
+  if(row&&row.kind!=='instruction'){
+   const parent=row.parent_id?db.runRow(row.parent_id):null;
+   if(parent)row=parent;
+   else if(row.parent_conversation_id&&!db.latestRunOf(row.parent_conversation_id)){
+    const conv=refreshOneConversation(db.conversation(row.parent_conversation_id),workers);
+    if(conv?.store==='pi'){const item=mapConversation(conv,projects,workers),kids=db.orphanChildrenOfConversation(conv.id),counts=db.artifactCounts({runIds:kids.map(k=>k.run_id).filter(Boolean)}),marks=db.readMarks([conv.id,...kids.map(k=>k.id)]);return {thread:assembleConversationThread(item,kids,counts,key=>Math.max(from,marks.get(key)||0)),conversationRow:conv};}
+   }
+  }
+  if(!row){const latest=db.latestRunOf(id);if(latest)row=db.runRow(latest);}
+  if(row){
+   const kids=db.childRunRows(row.id),runIds=[row,...kids].map(item=>item.run_id).filter(Boolean),counts=db.artifactCounts({runIds}),marks=db.readMarks([row.id,...kids.map(k=>k.id)]);
+   const conv=row.conversation_id?refreshOneConversation(db.conversation(row.conversation_id),workers):undefined;
+   return {thread:assembleRunThread(row,kids,counts,key=>Math.max(from,marks.get(key)||0)),conversationRow:conv};
+  }
+  const conv=refreshOneConversation(db.conversation(id),workers);
+  if(conv?.store==='pi'){
+   const item=mapConversation(conv,projects,workers),kids=db.orphanChildrenOfConversation(conv.id),counts=db.artifactCounts({runIds:kids.map(k=>k.run_id).filter(Boolean)}),marks=db.readMarks([conv.id,...kids.map(k=>k.id)]);
+   return {thread:assembleConversationThread(item,kids,counts,key=>Math.max(from,marks.get(key)||0)),conversationRow:conv};
+  }
+  return null;
+ }
+ function resolve(id,projects,workers){
+  if(!walked)scan(projects,workers,{store:'pi',checkFiles:false});
+  else{const known=new Map();syncPending(workers,known);}
+  const found=resolveOnce(id,projects,workers);if(found)return found;
+  scan(projects,workers,{full:true,store:'pi'});
+  const again=resolveOnce(id,projects,workers);
+  if(!again)throw Object.assign(Error('이 지시를 찾을 수 없습니다.'),{status:404});return again;
+ }
+ return {
+  /** 새 대화 파일의 경로를 기억해 둔다. 파일은 첫 메시지가 저장될 때 생기므로 다음 조회에서 등록한다. */
+  note(file){if(conversationKey(file))pending.add(file);},
+  /** 왼쪽 목록: 지시를 시작 시각 내림차순으로. status는 running·failed, q는 지시·대화·참여자·결과물 이름에서 찾는다. */
+  listThreads({projects,workers,project,status,q,cursor,limit=200}){
+   const size=Math.min(500,Math.max(1,Math.floor(Number(limit)||200))),query=String(q||'').trim().toLocaleLowerCase();
+   let scoped=threadRows(projects,workers,{project});
+   if(query){const names=new Map();for(const {run_id:runId,name} of db.artifactNames({projectId:project})){if(!names.has(runId))names.set(runId,[]);names.get(runId).push(name);}
+    scoped=scoped.filter(thread=>[thread.title,...thread.children.map(child=>child.title),...[thread,...thread.children].flatMap(item=>names.get(item.runId)||[])].some(value=>String(value||'').toLocaleLowerCase().includes(query)));}
+   const running=thread=>live.has(thread.status)||thread.children.some(child=>live.has(child.status));
+   const counts={all:scoped.length,running:scoped.filter(running).length,failed:scoped.filter(thread=>thread.hasFailure).length};
+   const filtered=status==='running'?scoped.filter(running):status==='failed'?scoped.filter(thread=>thread.hasFailure):scoped;
+   const start=cursor?filtered.findIndex(thread=>thread.id===cursor)+1:0,page=filtered.slice(start,start+size);
+   return {threads:page,counts,nextCursor:start+size<filtered.length?page.at(-1).id:null};
+  },
+  /** 지시 하나의 상세. 지시 ID, 참여자 ID, 대화 키를 모두 받으며, 오른쪽 보기 4탭이 쓸 본문과 실행 기록을 함께 돌려준다. */
+  async threadDetail(id,{projects,workers,getTask=taskId=>db.getTask(taskId),seq}){
+   const {thread:baseThread,conversationRow}=resolve(id,projects,workers),runIdSet=new Set([baseThread,...baseThread.children].map(item=>item.runId).filter(Boolean));
+   const headSession=baseThread.kind==='conversation'?null:db.getRun(baseThread.id);
+   const thread=headSession?{...baseThread,...(headSession.consultation?{consultation:headSession.consultation}:{}),...(headSession.triad?{triad:headSession.triad}:{}),...(headSession.tokens?{tokens:headSession.tokens}:{})}:baseThread;
+   const mappedConversation=conversationRow?mapConversation(conversationRow,projects,workers):null;
+   const conversation=mappedConversation?{key:mappedConversation.key,sessionId:mappedConversation.sessionId,title:mappedConversation.title,projectId:mappedConversation.projectId,startedAt:mappedConversation.started?new Date(mappedConversation.started).toISOString():null,updatedAt:mappedConversation.updated?new Date(mappedConversation.updated).toISOString():null}:null;
+   const enrich=item=>{
+    const session=db.getRun(item.id)||{},record=db.runRecord(item.runId),worker=workers.find(w=>w.id===item.workerId);
+    const isLiveRun=Boolean(live.has(item.status)&&worker?.runId&&worker.runId===item.runId&&typeof worker.output==='string');
+    const task=item.taskId?getTask(item.taskId):undefined;
+    if(Array.isArray(task?.runIds))for(const rid of task.runIds)if(rid)runIdSet.add(rid);
+    const instruction=item.taskId?(task?.instruction!==undefined&&task?.instruction!==null?String(task.instruction):record.instruction):String(record.instruction||item.title||'');
+    const savedOutput=item.taskId&&task?.output!==undefined&&task?.output!==null?String(task.output):(record.hasOutput?record.output:String(session.lastResponse??''));
+    const output=isLiveRun?worker.output:savedOutput;
+    return {...item,attention:session.attention||task?.attention||'normal',tokens:session.tokens||0,summary:session.summary??null,...(session.consultation?{consultation:session.consultation}:{}),...(task?.triad||session.triad?{triad:task?.triad||session.triad}:{}),instruction,output,files:Array.isArray(task?.files)?task.files:[],interventions:Array.isArray(task?.interventions)?task.interventions:[],toolCount:record.toolCount,events:record.events,eventsTruncated:record.truncated};
+   };
+   const rawParticipants=thread.kind==='conversation'?thread.children.map(child=>({...child,role:child.kind==='opinion'?'opinion':'task'})):[{...thread,role:thread.kind==='instruction'?'director':thread.kind==='opinion'?'opinion':'task'},...thread.children.map(child=>({...child,role:child.kind==='opinion'?'opinion':'task'}))];
+   // 본문과 결과물은 여기까지 한 번에(await 없이) 읽는다. 이때의 이벤트 번호를 함께 돌려줘 화면이 그 뒤에 온 이벤트만 덧붙이게 한다.
+   const participants=rawParticipants.map(enrich),artifacts=db.artifactsOf([...runIdSet]),at=seq?.();
+   let messagesPage=null;
+   if(conversationRow?.transcript_path&&fs.existsSync(conversationRow.transcript_path)){
+    messagesPage=await readTranscriptTail(conversationRow.transcript_path);
+   }
+   return {requestedId:id,...(at===undefined?{}:{seq:at}),thread,conversation,participants,artifacts,...(messagesPage?{messages:messagesPage.messages,totalMessages:messagesPage.totalMessages,truncatedMessages:messagesPage.truncatedMessages,nextMessageOffset:null}:{})};
+  },
+  markThreadRead(id,{projects,workers}){const {thread}=resolve(id,projects,workers),ids=[thread.id,...thread.children.map(child=>child.id)];return {read:ids,at:db.markRead(ids)};},
+  // tasks(): 작업 메타 목록. 목록을 낼 때만 부른다.
+  async handle(url,projects,workers,workSessions=[],{tasks=()=>[]}={}){
+   const items=scan(projects,workers);
+   if(!url.searchParams.has('key')){
+    const extra=tree(items,workSessions,tasks(),workers);
+    return {sessions:items.map(({file,owner,...s},index)=>{const purpose=purposeOf({...s,owner},workSessions);return {...s,...extra[index],...(purpose?{purpose}:{})};}).sort((a,b)=>b.updated-a.updated)};
+   }
+   const requested=url.searchParams.get('key'),item=items.find(i=>i.key===requested)??scan(projects,workers,{full:true}).find(i=>i.key===requested);
+   if(!item)throw Object.assign(Error('이 세션을 찾을 수 없습니다.'),{status:404});
+   const offset=Number(url.searchParams.get('offset')||0);
+   return readMessages(item.file,offset);
+  },
+ };
+}

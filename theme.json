@@ -1,0 +1,15 @@
+{
+  "background": "oklch(18% 0.025 258)",
+  "backgroundTop": "oklch(23% 0.037 260)",
+  "backgroundBottom": "oklch(18% 0.026 248)",
+  "card": "oklch(26% 0.035 258)",
+  "cardHover": "oklch(29% 0.047 255)",
+  "placeholder": "oklch(25% 0.031 258)",
+  "foreground": "oklch(95% 0.009 250)",
+  "secondary": "oklch(76% 0.023 254)",
+  "muted": "oklch(67% 0.022 254)",
+  "accent": "oklch(78% 0.14 244)",
+  "progress": "oklch(67% 0.085 245)",
+  "border": "oklch(30% 0.024 258)",
+  "attention": "oklch(81% 0.105 83)"
+}
