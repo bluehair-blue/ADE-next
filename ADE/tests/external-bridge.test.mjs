@@ -87,7 +87,7 @@ function fixture(t) {
   const library = { root: process.cwd(), list: () => store.state.projects, get: id => { const project = store.state.projects.find(p => p.id === id); if (!project) throw Error('Unknown project'); return project; } };
   const artifacts = { watch() {}, register() { return null; } };
   const runtimeDir=fs.mkdtempSync(path.join(os.tmpdir(),'ade-external-'));
-  const workers = new Workers({ store, library, artifacts, runtimeDir });
+  const workers = new Workers({ store, library, artifacts, runtimeDir, loadModels: async () => [] });
   workers.providers = ['gpt','gemini'].map(id => ({ id, available: true, model: id + '-model', label: id })); workers.refresh = async () => workers.providers;
   const team = new Team({ store, workers, library }); workers.team = team;
   const bridge = new ExternalBridge({ store, workers, library, team });

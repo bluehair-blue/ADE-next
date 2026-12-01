@@ -15,7 +15,7 @@ import {
   refreshAgyUsageInBackground,
   rememberAgyExhausted,
 } from './agy-cli.mjs';
-import { classifyAcpError, createAgyAcpClient } from './agy-acp-client.mjs';
+import { acpToolOutput, classifyAcpError, createAgyAcpClient } from './agy-acp-client.mjs';
 
 const AGY_MAIN_PROVIDERS = ['google-vertex', 'google', 'github-copilot'];
 const EXCLUDED_NATIVE_TOOLS = new Set(['terminal', 'read', 'write', 'edit', 'grep', 'find', 'ls']);
@@ -40,19 +40,6 @@ function normalizeAcpToolArgs(raw) {
     ...(typeof args.Path === 'string' && !args.path ? { path: args.Path } : {}),
     ...(typeof args.CommandLine === 'string' && !args.command ? { command: args.CommandLine } : {}),
   };
-}
-
-function extractAcpToolOutput(update) {
-  if (typeof update.rawOutput === 'string') return update.rawOutput;
-  if (update.rawOutput && typeof update.rawOutput === 'object') {
-    if (typeof update.rawOutput.output === 'string') return update.rawOutput.output;
-    try { return JSON.stringify(update.rawOutput); } catch {}
-  }
-  if (Array.isArray(update.content)) {
-    const texts = update.content.map(item => item?.content?.text ?? item?.text ?? '').filter(Boolean);
-    if (texts.length) return texts.join('\n');
-  }
-  return '';
 }
 
 // AGY가 턴 끝에 주는 사용량은 그 턴의 모든 모델 호출을 더한 값이다(도구를 쓸 때마다 컨텍스트를 다시 읽는다).
@@ -419,7 +406,7 @@ export function installAgyMain({
             if (!tracked.ended && (status === 'completed' || status === 'failed' || status === 'error' || status === 'cancelled')) {
               tracked.ended = true;
               const isError = status !== 'completed';
-              const text = extractAcpToolOutput(update);
+              const text = acpToolOutput(update);
               await agent.processEvents({
                 type: 'tool_execution_end',
                 toolCallId,

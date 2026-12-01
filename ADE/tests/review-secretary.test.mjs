@@ -142,3 +142,16 @@ test('the route the request actually took is reported: Copilot, the original con
  assert.equal(routeText({via:'github-copilot'}),'Copilot 경유');assert.match(routeText(refused),/^Copilot 할당량 소진 · 기존 연결 사용 · .+에 다시 확인$/);assert.equal(routeText(null,'google-vertex'),'기존 연결 직접');assert.equal(routeText(null,'github-copilot'),'Copilot 직접','a model only Copilot has sends no route notice');
  const stderr=sink();assert.equal(await main(['--ask','q'],{stdin:pipedInput(''),stdout:sink(),stderr,runtimeFactory:fakeRuntime([ok('x')],[viaCopilot]).factory}),0);assert.match(stderr.text,/gemini\/gemini-4-neon · 경로 Copilot 경유 · 추론 high/);
 });
+
+test('a standard input that stays open and silent is named as the reason for waiting, and a closed one is not',async()=>{
+ const {PassThrough}=await import('node:stream');
+ const open=Object.assign(new PassThrough(),{isTTY:false}),waiting=sink();
+ const pending=main(['--ask','q'],{stdin:open,stdout:sink(),stderr:waiting,runtimeFactory:fakeRuntime([ok('x')]).factory,agyFirst:async()=>({status:'skipped'}),stdinNoticeMs:10});
+ await new Promise(resolve=>setTimeout(resolve,60));
+ assert.match(waiting.text,/표준 입력이 닫히기를 기다리고 있습니다/);
+ open.end();assert.equal(await pending,0);
+ assert.equal(waiting.text.match(/표준 입력이 닫히기를/g).length,1,'said once');
+ const closed=sink();
+ assert.equal(await main(['--ask','q'],{stdin:pipedInput(''),stdout:sink(),stderr:closed,runtimeFactory:fakeRuntime([ok('x')]).factory,agyFirst:async()=>({status:'skipped'}),stdinNoticeMs:10}),0);
+ assert.doesNotMatch(closed.text,/표준 입력/);
+});

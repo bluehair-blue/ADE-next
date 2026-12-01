@@ -114,21 +114,23 @@ export function parseReviewArgs(argv){
  return {ask:values.ask,files:values.file??[],provider:modelArg.slice(0,slash),model:modelArg.slice(slash+1),thinking};
 }
 
-async function readPipedInput(stdin){
+// 닫히지 않는 입력(백그라운드 실행 등)은 끝없이 기다리게 된다. 입력이 조용하면 기다리는 까닭을 한 번 알린다.
+async function readPipedInput(stdin,{notice,noticeMs}={}){
  if(stdin.isTTY)return '';
- const chunks=[];for await(const chunk of stdin)chunks.push(typeof chunk==='string'?Buffer.from(chunk):chunk);
+ const timer=notice?setTimeout(notice,noticeMs):null,chunks=[];
+ try{for await(const chunk of stdin){clearTimeout(timer);chunks.push(typeof chunk==='string'?Buffer.from(chunk):chunk);}}finally{clearTimeout(timer);}
  const bytes=Buffer.concat(chunks);
  try{return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{throw inputError('표준 입력이 UTF-8 텍스트가 아닙니다.');}
 }
 
 const configuredAgyFirst=input=>tryAgyFirst({enabled:routing.agyFirst,exe:agyExecutable({configured:agyExe}),runtimeDir,reserveRatio:routing.quotaReserveRatio,...input});
 
-export async function main(argv,{stdin=process.stdin,stdout=process.stdout,stderr=process.stderr,runtimeFactory,sleep,agyFirst=configuredAgyFirst,now=Date.now}={}){
+export async function main(argv,{stdin=process.stdin,stdout=process.stdout,stderr=process.stderr,runtimeFactory,sleep,agyFirst=configuredAgyFirst,now=Date.now,stdinNoticeMs=5000}={}){
  const warn=message=>stderr.write(message+'\n');
  let options,request;
  try{
   options=parseReviewArgs(argv);
-  request=buildReviewRequest({ask:options.ask,files:readReviewFiles(options.files),piped:await readPipedInput(stdin)});
+  request=buildReviewRequest({ask:options.ask,files:readReviewFiles(options.files),piped:await readPipedInput(stdin,{notice:()=>warn('검토 비서: 표준 입력이 닫히기를 기다리고 있습니다. 붙일 입력이 없으면 입력을 닫고 다시 실행하세요(bash: < /dev/null, PowerShell: $null | node ...).'),noticeMs:stdinNoticeMs})});
  }catch(error){warn(error.message);return 2;}
  for(const cut of request.truncations)warn(`검토 비서: ${cut.source}을(를) ${cut.totalLines}줄 중 ${cut.keptLines}줄까지만 넣었습니다(${cut.reason}).`);
  // 설정의 routing.agyFirst가 켜져 있으면 Gemini는 AGY 구독으로 먼저 보낸다. 답을 받지 못하면 사유를 알리고 아래의 기존 연결로 보낸다.

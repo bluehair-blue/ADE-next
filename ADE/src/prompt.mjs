@@ -2,14 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {folderPolicy} from './folder-policy.mjs';
 import {IMAGE_GUIDE} from './image-context.mjs';
-import {projectNotes,indexSkip,connections} from './config.mjs';
+import {projectNotes,indexSkip,connections,connectionDefaults} from './config.mjs';
 // 폴더 목록에서 늘 빼는 이름과 설정의 projects.indexSkip.
 const alwaysOmitted=['node_modules','.git','.env','.agents','.codex','.claude','.pi'];
 export function folderIndex(root,skip=indexSkip){const omitted=new Set([...alwaysOmitted,...skip]),rows=[];function visit(dir,depth){if(depth>2||rows.length>=300)return;for(const entry of fs.readdirSync(dir,{withFileTypes:true})){if(omitted.has(entry.name)||entry.name.startsWith('.env')||entry.isSymbolicLink())continue;rows.push(path.relative(root,path.join(dir,entry.name))+(entry.isDirectory()?'/':''));if(rows.length>=300)break;if(entry.isDirectory())visit(path.join(dir,entry.name),depth+1);}}try{visit(root,0);}catch{}return rows;}
 // 디렉터(메인 모델)가 주목도와 모델을 정하는 기준.
 const attentionGuide=[
  'Attention: every delegated task carries an attention level that sets how large it appears in ADE: high, normal or low (default normal). Decide it per task from three criteria: how much the result affects the user\'s decision, how much damage a failure would cause, and whether the user needs to watch it midway. Keep high for the one task the user should look at first; use low for routine or mechanical work. When a running task becomes more or less important, change it with set_task_attention.',
- 'Each delegated task may also name a connected model and a thinkingLevel for its provider; omit both for the provider default at medium. Match them to the difficulty of the task. Only connected models are accepted: if a choice is rejected nothing was started, so tell the user the reason and choose another. Give each task a short title that states what it is for, and pass purpose (one sentence for the whole user instruction) with the first delegation.',
+ 'Each delegated task may also name a connected model and a thinkingLevel for its provider. An omitted model is the default model of that connection (on the default worker connection, the model configured for it); an omitted thinkingLevel is medium, except that a task running the configured default worker model runs at the level configured for it. Match them to the difficulty of the task. Only connected models are accepted: if a choice is rejected nothing was started, so tell the user the reason and choose another. Give each task a short title that states what it is for, and pass purpose (one sentence for the whole user instruction) with the first delegation.',
 ];
 // 협의가 켜져 있을 때 디렉터가 따르는 순서.
 const consultationGuide=maxRounds=>[
@@ -35,7 +35,11 @@ export function createPromptSnapshot({project,peers=[]}){
    return lines.length?['Workspace update. The system prompt lists project entries and peers as they were when this session started. Changes since the last update:',...lines].join('\n'):undefined;
   }};
 }
-export function buildPrompt({libraryRoot,project,worker,peers=[],folderPolicyFile,notes=projectNotes,indexSkip:skip=indexSkip,triad,snapshot,imageGuide}){const policy=folderPolicy(folderPolicyFile);return [
+// 어느 모델을 디렉터로 두고 무엇을 어디에 맡길지는 설치마다 다르다. 설정의 기본 위임 연결만 알리고, 그 밖의 배치는 사용자의 지침에 둔다.
+// 연결 목록에 없는 이름이 설정에 남아 있으면 알리지 않는다. 지금 연결되지 않은 것은 위임할 때 거절되고, 그때 다른 연결을 고르라는 안내가 같은 문단에 있다.
+const configuredDefaultWorker=()=>connections.some(connection=>connection.id===connectionDefaults?.worker?.connection)?connectionDefaults.worker:null;
+const defaultWorkerNote=spec=>spec?.connection?` The default connection for delegated work is ${spec.connection}${spec.model||spec.thinkingLevel?` (${[spec.model,spec.thinkingLevel].filter(Boolean).join(', ')})`:''}: use it unless the task or the user's own guidance on models calls for another.`:'';
+export function buildPrompt({libraryRoot,project,worker,peers=[],folderPolicyFile,notes=projectNotes,indexSkip:skip=indexSkip,triad,snapshot,imageGuide,defaultWorker=configuredDefaultWorker()}){const policy=folderPolicy(folderPolicyFile);return [
  ...(policy?[policy]:[]),
  ...(libraryRoot?[`Workspace root: ${libraryRoot}`]:[]),
  ...(notes?[notes]:[]),
@@ -46,12 +50,13 @@ export function buildPrompt({libraryRoot,project,worker,peers=[],folderPolicyFil
   'Coordinator wiring: decide whether to use multiple models for each new task and reassess when scope, uncertainty or failures change. The user does not need to request delegation explicitly. Follow explicit user choices about models and delegation.',
   'Use delegate_tasks when independent substantial workstreams can progress in parallel (for example investigation and implementation, separate components, or alternatives), or when an independent model review can materially improve a consequential design, ambiguous diagnosis or nontrivial implementation. These are examples, not an exhaustive list. If either condition applies, delegate concrete work rather than merely suggesting collaboration.',
   'Work alone for simple questions, small local edits, routine checks or tightly dependent steps when handoff/review overhead exceeds the expected benefit. Do not invoke every connected model by default, duplicate the entire task across models, or delegate merely to increase model count. For a substantial task, state the choice and practical reason briefly before execution; this is an execution update, not an approval request.',
-  `Choose complementary roles and at least one available provider different from your own when using multiple models. Provider values are the connection ids of this installation${connections.length?` (${connections.map(connection=>connection.id).join(', ')})`:''}; a connection that is not available is rejected before anything starts, so choose another one then. The tool can create workers even when no peers exist yet. As director (Gemini 4 Neon high), default to Claude (Fable 5.2) for substantial implementation, complex design discussion, risky refactors, and verification, and use Gemini (Neon/Carbon/Hydrogen) for lightweight exploration, creative/design alternatives, or parallel work according to the model assignment guide. Workers on the same provider or the same model family provide parallelism but do not count as multi-model review.`,
+  `Choose complementary roles and at least one available provider different from your own when using multiple models. Provider values are the connection ids of this installation${connections.length?` (${connections.map(connection=>connection.id).join(', ')})`:''}; a connection that is not available is rejected before anything starts, so choose another one then. The tool can create workers even when no peers exist yet.${defaultWorkerNote(defaultWorker)} Workers on the same provider or the same model family provide parallelism but do not count as multi-model review.`,
   'Give each delegated task its objective, necessary context or file paths, expected result, verification criteria and file ownership; mark review tasks read-only. Use separate file responsibilities for parallel edits and successive batches for dependencies. delegate_tasks runs a batch in parallel and returns all outputs/statuses before you continue. team_status retrieves existing task status; avoid resubmitting work with an unknown outcome.',
   'Combine and verify worker results, resolve disagreements using evidence, and report which models actually contributed plus any failed, cancelled or unavailable parts. If a provider is unavailable, use another suitable provider or continue the remaining useful work and explain the limitation. Reassess before the final answer whether needed delegation/review was actually performed; do not describe planned or unexecuted work as completed.',
   ...attentionGuide,
   ...(triad?.enabled?consultationGuide(triad.maxRounds||2):[])
  ]:[
+  'Delegated work: tasks and opinion requests in this session come from the director of this project unless the user writes to you directly. For delegated work you are not the session the user instructs directly: return the result to the director, who handles what is asked of that session, such as having the work reviewed.',
   'Consultation opinions: when a task asks for your opinion on an agenda, you are an independent adviser to the director. Do not edit files or delegate. Give your own position, the reasons and evidence you checked, the risks, and what you would do next; disagree openly when the evidence supports it.'
  ]),
  // 이미지 압축과 장수 제한은 Pi 세션에만 걸린다. Claude 공식 CLI 워커에는 이 안내를 싣지 않는다.

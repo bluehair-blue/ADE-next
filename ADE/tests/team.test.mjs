@@ -229,6 +229,48 @@ test('the director changes attention while a task runs and the change reaches AD
   await assert.rejects(team.request(main.id, 'set_task_attention', { taskId: task.id, attention: 'low' }), /끝난 작업/);
 });
 
+test('a task that names only the default worker connection runs at the model and level configured for it', async t => {
+  const { team, workers } = setup(t), main = await team.main('p1'); withCatalog(workers);
+  team.workerDefault = () => ({ connection: 'gemini', model: 'gemini-3.8-flash', thinkingLevel: 'high' });
+  const pending = team.request(main.id, 'delegate_tasks', { tasks: [
+    { provider: 'gemini', instruction: 'default connection, nothing chosen' },
+    { provider: 'gpt', instruction: 'another connection' },
+    { provider: 'gemini', instruction: 'level chosen', thinkingLevel: 'low' },
+    { provider: 'gemini', instruction: 'another model chosen', model: 'gemini-4-argon' },
+    { provider: 'gemini', instruction: 'the configured model named', model: 'gemini-3.8-flash' },
+  ] });
+  await until(() => workers.runs.length === 5);
+  assert.deepEqual(workers.runs.map(run => [workers.get(run.id).model, workers.get(run.id).thinkingLevel]), [
+    ['gemini-3.8-flash', 'high'], ['gpt-6-astra', 'medium'], ['gemini-3.8-flash', 'low'], ['gemini-4-argon', 'medium'], ['gemini-3.8-flash', 'high'],
+  ]);
+  for (const run of [...workers.runs]) workers.finish(run, 'done');
+  await pending;
+  // 수준만 적힌 설정은 그 연결의 기본 모델에 걸린다.
+  team.workerDefault = () => ({ connection: 'gpt', thinkingLevel: 'low' });
+  const levelOnly = team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'gpt', instruction: 'default model' }, { provider: 'gpt', instruction: 'another model', model: 'gpt-6-mini' }] });
+  await until(() => workers.runs.length === 7);
+  assert.deepEqual(workers.runs.slice(5).map(run => [workers.get(run.id).model, workers.get(run.id).thinkingLevel]), [['gpt-6-astra', 'low'], ['gpt-6-mini', 'medium']]);
+  for (const run of workers.runs.slice(5)) workers.finish(run, 'done');
+  await levelOnly;
+});
+
+test('a configured default worker model or level that is not connected is refused before any worker is created', async t => {
+  const { team, workers, store } = setup(t), main = await team.main('p1'); withCatalog(workers);
+  const before = store.state.workers.length, plain = [{ provider: 'gemini', instruction: 'nothing chosen' }];
+  team.workerDefault = () => ({ connection: 'gemini', model: 'gemini-not-connected', thinkingLevel: 'high' });
+  await assert.rejects(team.request(main.id, 'delegate_tasks', { tasks: plain }), { status: 422, message: /설정의 기본 위임 모델이 Gemini에 연결된 모델이 아닙니다: gemini-not-connected/ });
+  await assert.rejects(team.request(main.id, 'delegate_tasks', { tasks: [{ ...plain[0], thinkingLevel: 'low' }] }), { status: 422, message: /설정의 기본 위임 모델/ }, 'a level chosen by the director does not hide the bad model');
+  team.workerDefault = () => ({ connection: 'gpt', model: 'gpt-6-mini', thinkingLevel: 'high' });
+  await assert.rejects(team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'gpt', instruction: 'nothing chosen' }] }), { status: 422, message: /설정의 기본 위임 추론 수준\(high\)을 쓸 수 없습니다\. gpt-6-mini의 추론 수준: low, medium/ });
+  assert.equal(store.state.workers.length, before); assert.equal(store.state.tasks.length, 0);
+  // 고른 것도 설정에 적힌 것도 없는 묶음은 모델 목록을 부르지 않는다.
+  team.workerDefault = () => ({ connection: 'gemini' }); workers.catalogCalls = 0;
+  const pending = team.request(main.id, 'delegate_tasks', { tasks: plain });
+  await until(() => workers.runs.length === 1);
+  assert.equal(workers.catalogCalls, 0);
+  workers.finish(workers.runs[0], 'done'); await pending;
+});
+
 test('workers run with the model and reasoning level chosen per task and the actual values are recorded', async t => {
   const { team, workers, store } = setup(t), main = await team.main('p1'); withCatalog(workers);
   const first = team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'gemini', instruction: 'Opinion', model: 'gemini-3.8-flash', thinkingLevel: 'high' }, { provider: 'gpt', instruction: 'Check' }] });

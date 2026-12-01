@@ -2,14 +2,14 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {ATTENTION_LEVELS,THINKING_LEVELS} from './team-tools.mjs';
 import {conversationKey} from './state-db.mjs';
-import {requireSelection} from './connections.mjs';
+import {defaultSelection,requireSelection} from './connections.mjs';
 // 워커를 만들기 전에 거절한 요청. 422는 "아무것도 내보내지 않았다"는 뜻으로 Pi 쪽이 구분해 읽는다.
 const rejected=message=>Object.assign(Error(message),{status:422,code:'TASK_REJECTED'});
 const active=new Set(['queued','starting','running','intervening','cancelling']);
 const busy=new Set(['starting','running','waiting_tool','cancelling']);
 const abortError=()=>Object.assign(Error('팀 작업 대기가 중지되었습니다.'),{name:'AbortError'});
 export class Team{
- constructor({store,workers,library}){Object.assign(this,{store,workers,library});store.state.tasks??=[];this.mainLocks=new Map();this.allocation=Promise.resolve();this.waiters=new Set();this.closed=false;
+ constructor({store,workers,library,workerDefault=providers=>defaultSelection('worker',providers)}){Object.assign(this,{store,workers,library,workerDefault});store.state.tasks??=[];this.mainLocks=new Map();this.allocation=Promise.resolve();this.waiters=new Set();this.closed=false;
   for(const task of store.state.tasks)if(active.has(task.status)){task.status='interrupted';task.error='앱 실행이 중단되었습니다. 기존 결과는 보존되며 자동 재전송하지 않습니다.';}
   store.save();
   this.listener=e=>{try{this.onEvent(e);}catch(error){if(store.txDepth)throw error;store.event('team_error',{projectId:e.projectId,error:error.message});}};
@@ -40,12 +40,21 @@ export class Team{
  triadMeta(owner,triad){if(triad===undefined||triad===null)return null;if(typeof triad.id!=='string'||!/^[a-zA-Z0-9_-]{1,64}$/.test(triad.id)||!Number.isInteger(triad.round)||triad.round<1||triad.round>9)throw rejected('협의 묶음 정보가 올바르지 않습니다.');if(this.store.state.tasks.some(t=>t.ownerId===owner.id&&t.triad?.id===triad.id&&t.triad.round===triad.round))throw rejected('이 협의의 같은 차수는 이미 내보냈습니다. 자동으로 다시 보내지 않습니다.');return {id:triad.id,round:triad.round};}
  // 모든 항목을 먼저 검사하고, 통과한 뒤에만 워커를 고르거나 만든다. 하나라도 거절되면 워커를 만들지 않는다.
  async allocate(owner,specs,{triad}={}){if(!Array.isArray(specs)||!specs.length)throw rejected('분배할 작업을 하나 이상 지정하세요.');const meta=this.triadMeta(owner,triad);
-  const chosen=specs.some(spec=>spec?.model!==undefined||spec?.thinkingLevel!==undefined),catalog=chosen&&this.workers.catalog?await this.workers.catalog():null;if(!catalog)await this.workers.refresh();
+  // 디렉터가 고른 값과 설정의 기본 위임 값은 연결된 모델 목록에 비춰 본다. 둘 다 없는 묶음은 목록을 부르지 않는다.
+  const configured=this.workerDefault(this.workers.providers),takesConfigured=spec=>configured?.connection===spec?.provider&&(spec.model===undefined&&configured.model!==undefined||spec.thinkingLevel===undefined&&configured.thinkingLevel!==undefined);
+  const chosen=specs.some(spec=>spec?.model!==undefined||spec?.thinkingLevel!==undefined||takesConfigured(spec)),catalog=chosen&&this.workers.catalog?await this.workers.catalog():null;if(!catalog)await this.workers.refresh();
+  const preset=this.workerDefault(this.workers.providers);
   const planned=specs.map(spec=>{if(!spec||typeof spec.instruction!=='string'||!spec.instruction.trim())throw rejected('각 워커의 작업 지시가 필요합니다.');const d=this.workers.providers.find(p=>p.id===spec.provider);if(!d?.available)throw rejected((d?.name||spec.provider)+' 연결을 확인하세요.');
    const attention=spec.attention??'normal';if(!ATTENTION_LEVELS.includes(attention))throw rejected('주목도는 high, normal, low 중 하나입니다.');
    if(spec.model!==undefined&&(typeof spec.model!=='string'||!spec.model.trim()))throw rejected('모델 이름이 올바르지 않습니다.');
-   const model=spec.model??d.model,thinkingLevel=spec.thinkingLevel??'medium';if(!THINKING_LEVELS.includes(thinkingLevel))throw rejected('추론 수준은 '+THINKING_LEVELS.join(', ')+' 중 하나입니다.');
-   const known=catalog?.find(p=>p.id===spec.provider)?.models;if(known){const entry=known.find(m=>m.id===model);if(spec.model!==undefined&&!entry)throw rejected((d.name||spec.provider)+'에 연결된 모델이 아닙니다: '+spec.model);if(spec.thinkingLevel!==undefined&&entry?.thinkingLevels?.length&&!entry.thinkingLevels.includes(thinkingLevel))throw rejected(model+'의 추론 수준: '+entry.thinkingLevels.join(', '));}
+   // 설정의 기본 위임 연결에서는 모델을 적지 않으면 거기 적힌 모델로 돌고, 그 모델로 도는 작업은 수준을 적지 않으면 거기 적힌 수준으로 돈다.
+   const onPreset=preset?.connection===spec.provider,presetModel=onPreset?preset.model??d.model:undefined,model=spec.model??presetModel??d.model;
+   const presetLevel=onPreset&&model===presetModel&&spec.thinkingLevel===undefined?preset.thinkingLevel:undefined,thinkingLevel=spec.thinkingLevel??presetLevel??'medium';
+   if(!THINKING_LEVELS.includes(thinkingLevel))throw rejected((presetLevel?'설정의 기본 위임 추론 수준이 올바르지 않습니다. ':'')+'추론 수준은 '+THINKING_LEVELS.join(', ')+' 중 하나입니다.');
+   const known=catalog?.find(p=>p.id===spec.provider)?.models;if(known){const entry=known.find(m=>m.id===model);
+    if(!entry&&spec.model!==undefined)throw rejected((d.name||spec.provider)+'에 연결된 모델이 아닙니다: '+spec.model);
+    if(!entry&&onPreset&&preset.model!==undefined)throw rejected('설정의 기본 위임 모델이 '+(d.name||spec.provider)+'에 연결된 모델이 아닙니다: '+model);
+    if((spec.thinkingLevel!==undefined||presetLevel)&&entry?.thinkingLevels?.length&&!entry.thinkingLevels.includes(thinkingLevel))throw rejected((presetLevel?'설정의 기본 위임 추론 수준('+thinkingLevel+')을 쓸 수 없습니다. ':'')+model+'의 추론 수준: '+entry.thinkingLevels.join(', '));}
    return {spec,model,thinkingLevel,attention,explicit:spec.model!==undefined||spec.thinkingLevel!==undefined};});
   const reserved=new Set(),free=w=>!reserved.has(w.id)&&!busy.has(w.status)&&!this.store.state.tasks.some(t=>t.workerId===w.id&&active.has(t.status)),fits=(w,p)=>(p.model===undefined||w.model===p.model)&&(w.thinkingLevel||'medium')===p.thinkingLevel;
   for(const p of planned){const {spec}=p;let worker;

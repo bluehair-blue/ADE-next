@@ -12,7 +12,7 @@ function fixture(t) {
   store.state = { workers: [{ id: 'main', projectId: 'p', provider: 'gpt', role: 'main', status: 'idle' }, { id: 'child', projectId: 'p', provider: 'gpt', status: 'idle', inbox: [{ id: 'message', from: 'user', text: 'retain queued instruction' }] }], tasks: [], artifacts: [] };
   store.save = () => {}; store.event = (type, data = {}) => { const event = { type, ...data }; store.emit('event', event); return event; };
   const library = { get: () => ({ id: 'p', path: process.cwd() }) };
-  const workers = new Workers({ store, library, artifacts: { watch() {} }, runtimeDir: process.cwd() });
+  const workers = new Workers({ store, library, artifacts: { watch() {} }, runtimeDir: process.cwd(), loadModels: async () => [] });
   workers.providers = [{ id: 'gpt', available: true }]; workers.refresh = async () => workers.providers;
   const sent = [], transport = { isAlive: () => true, forceStop() {}, send: message => sent.push(message) }, state = { transport };
   workers.ensure = async () => { workers.children.set('child', state); return state; };

@@ -65,7 +65,9 @@ export function createAgyAcpClient({
   evaluate = evaluateCommand,
   spawnImpl = spawn,
   requestTimeoutMs = 60_000,
+  exitWaitMs = 5_000,
 }) {
+  let closing = Promise.resolve();
   let child = null;
   let rl = null;
   let closed = false;
@@ -264,8 +266,9 @@ export function createAgyAcpClient({
     }
   }
 
+  /** 프로세스를 끝낸다. 돌려주는 약속은 프로세스가 실제로 끝났을 때(늦어도 exitWaitMs 뒤) 풀린다. */
   function close() {
-    if (closed) return;
+    if (closed) return closing;
     closed = true;
     const proc = child;
     child = null;
@@ -274,7 +277,13 @@ export function createAgyAcpClient({
     rl?.close();
     rl = null;
     rejectAll(Error('AGY ACP client closed'));
-    if (!proc) return;
+    if (!proc) return closing;
+    // 같은 폴더를 이어받는 쪽이 아직 죽지 않은 AGY와 겹치지 않도록, 기다릴 수 있게 한다.
+    closing = new Promise(resolve => {
+      const timer = setTimeout(resolve, exitWaitMs);
+      timer.unref?.();
+      proc.once?.('close', () => { clearTimeout(timer); resolve(); });
+    });
     try { proc.stdin?.end(); } catch {}
     if (process.platform === 'win32' && proc.pid) {
       try {
@@ -286,6 +295,7 @@ export function createAgyAcpClient({
     } else {
       try { proc.kill(); } catch {}
     }
+    return closing;
   }
 
   return {
@@ -295,4 +305,95 @@ export function createAgyAcpClient({
     prompt,
     close,
   };
+}
+
+/** 도구 호출 갱신에서 결과 글을 꺼낸다. */
+export function acpToolOutput(update) {
+  if (typeof update.rawOutput === 'string') return update.rawOutput;
+  if (update.rawOutput && typeof update.rawOutput === 'object') {
+    if (typeof update.rawOutput.output === 'string') return update.rawOutput.output;
+    try { return JSON.stringify(update.rawOutput); } catch {}
+  }
+  if (Array.isArray(update.content)) {
+    const texts = update.content.map(item => item?.content?.text ?? item?.text ?? '').filter(Boolean);
+    if (texts.length) return texts.join('\n');
+  }
+  return '';
+}
+
+const TOOL_ENDED = new Set(['completed', 'failed', 'error', 'cancelled']);
+const printUsage = usage => usage && typeof usage === 'object' ? {
+  input_tokens: usage.inputTokens ?? 0,
+  output_tokens: usage.outputTokens ?? 0,
+  thinking_tokens: usage.thoughtTokens ?? 0,
+  cache_read_tokens: usage.cachedReadTokens ?? 0,
+  total_tokens: usage.totalTokens ?? 0,
+} : undefined;
+
+/**
+ * 프로젝트 폴더에서 도는 AGY 실행 하나(위임 작업, 협의 의견)를 ACP로 돌린다.
+ * 비대화 실행(`agy --print`)은 허가를 물을 수 없어 AGY가 셸 명령을 그대로 돌린다. ACP는 명령마다 허가를 물어 오므로 command-guard가 판정한다.
+ * 받는 값과 돌려주는 값, onStep에 넘기는 단계의 모양은 agy-cli.mjs의 runAgyTurn과 같다. model은 '모델-추론수준'이다.
+ */
+export async function runAgyAcpTurn({ exe, model, prompt, cwd, onStep = () => {}, timeoutMs = 0, env = process.env, signal, clientFactory = createAgyAcpClient }) {
+  const named = /^(.+)-(low|medium|high|xhigh)$/.exec(model ?? '');
+  if (!named) return { status: 'unsupported', message: `AGY 모델 이름을 읽지 못했습니다: ${model}` };
+  if (signal?.aborted) return { status: 'failed', message: '취소했습니다.' };
+  const started = Date.now(), denied = [], tools = new Map();
+  let steps = 0, answerStep = null, answer = '', afterTool = false, timedOut = false;
+  const step = value => { try { onStep(value); } catch {} };
+  const client = clientFactory({
+    exe, cwd, env, mcpServers: [],
+    onGuardBlock: info => denied.push(String(info?.command ?? '').replace(/\s+/g, ' ').slice(0, 80) || 'run_command'),
+    onUpdate: update => {
+      const kind = update?.sessionUpdate;
+      if (kind === 'agent_message_chunk' && update.content?.type === 'text' && update.content.text) {
+        // 도구가 시작되거나 끝난 뒤에 나온 글은 새 단계다. 마지막 단계의 글이 이 실행의 답이다.
+        if (answerStep === null || afterTool) { answerStep = steps++; answer = ''; afterTool = false; }
+        answer += update.content.text;
+        step({ step_type: 'agent_response', step_index: answerStep, text_delta: update.content.text });
+        return;
+      }
+      if (kind !== 'tool_call' && kind !== 'tool_call_update') return;
+      const id = update.toolCallId ?? `acp-${steps}`;
+      if (!tools.has(id)) { answerStep = null; tools.set(id, { index: steps++, ended: false }); }
+      const tool = tools.get(id), ended = TOOL_ENDED.has(update.status), parameters = update.args ?? update.rawInput;
+      if (tool.ended) return;
+      // 이름과 인자는 뒤따르는 갱신에 실려 오기도 한다.
+      if (update.name) tool.name = update.name;
+      if (parameters !== undefined) tool.parameters = parameters;
+      tool.ended = ended;
+      if (ended) afterTool = true;
+      step({
+        step_type: 'tool', step_index: tool.index, tool_name: tool.name,
+        tool_info: { name: tool.name, parameters: tool.parameters, ...(ended ? { output: acpToolOutput(update) } : {}) },
+        state: !ended ? 'ACTIVE' : update.status === 'completed' ? 'DONE' : 'ERROR',
+      });
+    },
+  });
+  // 취소와 시간 제한은 프로세스를 끝내는 것으로 건다. 세션을 여는 중이든 답을 기다리는 중이든 같은 길로 멈춘다.
+  const stop = () => { void client.close(); };
+  signal?.addEventListener('abort', stop, { once: true });
+  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; stop(); }, timeoutMs) : null;
+  try {
+    const result = await client.prompt({ promptBlocks: [{ type: 'text', text: prompt }], model: named[1], thinkingLevel: named[2], signal });
+    const usage = printUsage(result?.usage), measured = { ...(usage ? { usage } : {}), durationMs: Date.now() - started };
+    if (usage) step({ step_type: 'agent_response', step_index: answerStep ?? steps++, usage });
+    // 답은 마지막 도구 뒤에 나온 글이다. 도구로 끝났으면 답이 없는 것이다.
+    const text = answerStep === null ? '' : answer;
+    if (result?.stopReason === 'cancelled') return { status: 'failed', message: '취소했습니다.' };
+    if (text.trim()) return { status: 'ok', text, ...measured, ...(denied.length ? { deniedActions: denied } : {}) };
+    if (denied.length) return { status: 'denied', message: `허가가 필요한 도구(${denied.join(', ')})를 쓰려다 거절돼 답을 내지 못했습니다.`, ...measured };
+    return { status: 'empty', message: '빈 답을 냈습니다.', ...measured };
+  } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') return { status: 'failed', message: '취소했습니다.' };
+    if (timedOut) return { status: 'timeout', message: `${Math.round(timeoutMs / 1000)}초 안에 답하지 않았습니다.` };
+    const message = String(error?.message || error).slice(0, 2000);
+    return { status: /timed out/i.test(message) ? 'timeout' : classifyAcpError(error), message };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+    // 넘겨받는 Pi 워커가 같은 폴더에서 일하므로 AGY가 끝난 것을 보고 돌려준다.
+    await client.close();
+  }
 }

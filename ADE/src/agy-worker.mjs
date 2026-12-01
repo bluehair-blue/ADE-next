@@ -1,6 +1,8 @@
 // 위임 워커의 실행 하나를 AGY로 먼저 보내는 일: 지시 앞 안내, AGY 단계를 관제 이벤트로 옮기기, 넘김 판정, 넘길 때의 지시, 답한 길 표시.
-// AGY를 실제로 띄우는 일과 한도 기억은 agy-cli.mjs가 맡는다. worker.mjs는 여기서 만든 것을 실행 순서에 끼운다.
-import {tryAgyFirst,runAgyTurn,agyFallbackLabel,refreshAgyUsageInBackground,DEFAULT_RESERVE_RATIO} from './agy-cli.mjs';
+// 한도 기억과 대상 판정은 agy-cli.mjs가, AGY를 실제로 띄우는 일은 agy-acp-client.mjs의 runAgyAcpTurn이 맡는다. worker.mjs는 여기서 만든 것을 실행 순서에 끼운다.
+// 비대화 실행(agy --print)으로 띄우면 AGY가 셸 명령을 허가 없이 돌려 ADE의 명령 차단이 걸리지 않는다. ACP는 명령마다 허가를 물어 온다.
+import {tryAgyFirst,agyFallbackLabel,refreshAgyUsageInBackground,DEFAULT_RESERVE_RATIO} from './agy-cli.mjs';
+import {runAgyAcpTurn} from './agy-acp-client.mjs';
 
 // 파일을 고치고 명령을 돌리는 일까지 맡기므로 검토 비서(8분)보다 길게 둔다.
 export const AGY_TASK_TIMEOUT_MS=1_200_000;
@@ -8,7 +10,7 @@ export const AGY_TASK_TIMEOUT_MS=1_200_000;
 // AGY는 ADE의 시스템 입력과 도구를 받지 않는다. 개인 지침은 AGY가 ~/.gemini/GEMINI.md에서 스스로 읽으므로(2026-12-01 실측) 여기 싣지 않는다.
 export const HANDBACK_MARK='ADE_HANDBACK:';
 export const AGY_PREFACE=[
- 'You are running as a delegated worker of the ADE director, non-interactively through the AGY CLI. Work in the current folder and return the result as your final answer.',
+ 'You are running as a delegated worker of the ADE director, without a person at the keyboard. Work in the current folder and return the result as your final answer.',
  "ADE's own tools are not available in this run: preview, send_message to peer workers, MCP servers connected to ADE (mcp_tool), image_info and image_region.",
  `If the task cannot be completed without one of them, or a permission you need is refused, do not work around it: stop and reply with one plain line that starts with ${HANDBACK_MARK} followed by the reason. The task is then rerun by a worker that has those tools.`,
 ].join('\n');
@@ -103,7 +105,7 @@ const MISSED_TURNS=3;
  * exe(): AGY 실행 파일 경로(없으면 null). emit(type,data): 워커 이벤트. isCancelled(): 이번 실행이 취소됐는지.
  * record(input): AGY를 실제로 띄우기 직전에 불린다(요청 기록). trace(name,data,level): 디버그 기록.
  */
-export function createAgyFirst({enabled,exe,runtimeDir,provider,model,thinking,cwd,connectionLabel,emit,isCancelled=()=>false,record=()=>{},trace=()=>{},timeoutMs=AGY_TASK_TIMEOUT_MS,reserveRatio=DEFAULT_RESERVE_RATIO,tryFirst=tryAgyFirst,runTurn=runAgyTurn,refreshUsage=refreshAgyUsageInBackground}){
+export function createAgyFirst({enabled,exe,runtimeDir,provider,model,thinking,cwd,connectionLabel,emit,isCancelled=()=>false,record=()=>{},trace=()=>{},timeoutMs=AGY_TASK_TIMEOUT_MS,reserveRatio=DEFAULT_RESERVE_RATIO,tryFirst=tryAgyFirst,runTurn=runAgyAcpTurn,refreshUsage=refreshAgyUsageInBackground}){
  let controller,running,missed=[],handoff,shown;
  // 같은 글은 한 실행에 한 번만 알린다(Pi 세션은 모델 요청마다 경로를 알려 온다).
  const report=data=>{if(data.label===shown)return;shown=data.label;emit('route',data);};

@@ -26,8 +26,8 @@ export function createTeamTools({role,send}){
  }
  const task={type:'object',properties:{
   provider:providerSchema(),instruction:{type:'string',minLength:1},title:{type:'string',description:'Short statement of what this task is for. Shown in ADE as the purpose of the task.'},workerId:{type:'string'},files:{type:'array',items:{type:'string'}},
-  model:{type:'string',minLength:1,description:'Connected model id of this provider. Omit for the provider default.'},
-  thinkingLevel:{type:'string',enum:THINKING_LEVELS,description:'Reasoning level for this task. Omit for medium.'},
+  model:{type:'string',minLength:1,description:'Connected model id of this provider. Omit for the provider default; on the default worker connection that is the model configured for it.'},
+  thinkingLevel:{type:'string',enum:THINKING_LEVELS,description:'Reasoning level for this task. Omit for medium; a task that runs the configured default worker model runs at the level configured for it.'},
   attention:{type:'string',enum:ATTENTION_LEVELS,description:'How closely the user should watch this task in ADE. Omit for normal.'},
  },required:['provider','instruction'],additionalProperties:false};
  const tools=role==='main'?[
