@@ -97,12 +97,13 @@ export const DEFAULT_QUOTA_RESERVE_RATIO=0.2;
 function resolveRouting(value={}){
  plainObject(value,'routing');
  for(const key of ['copilotFirst','agyFirst','claudeCliFirst'])if(filled(value[key])&&typeof value[key]!=='boolean')throw Error(`settings.json routing.${key}: true나 false입니다.`);
+ if(filled(value.claudeChrome)&&typeof value.claudeChrome!=='boolean'&&value.claudeChrome!=='read')throw Error('settings.json routing.claudeChrome: false, "read", true 중 하나입니다.');
  let quotaReserveRatio=DEFAULT_QUOTA_RESERVE_RATIO;
  if(filled(value.quotaReserveRatio)){
   if(typeof value.quotaReserveRatio!=='number'||!Number.isFinite(value.quotaReserveRatio)||value.quotaReserveRatio<0||value.quotaReserveRatio>=1)throw Error('settings.json routing.quotaReserveRatio: 0 이상 1 미만의 숫자입니다.');
   quotaReserveRatio=value.quotaReserveRatio;
  }
- return {copilotFirst:value.copilotFirst===true,agyFirst:value.agyFirst===true,claudeCliFirst:value.claudeCliFirst===true,quotaReserveRatio};
+ return {copilotFirst:value.copilotFirst===true,agyFirst:value.agyFirst===true,claudeCliFirst:value.claudeCliFirst===true,claudeChrome:value.claudeChrome===true||value.claudeChrome==='read'?value.claudeChrome:false,quotaReserveRatio};
 }
 
 function list(value,name,item){

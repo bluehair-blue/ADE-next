@@ -65,7 +65,7 @@ Pi 콘솔을 열면 바로 지시를 입력할 수 있습니다. 프로젝트를
 
 - **점검:** 이 폴더에서 `npm run doctor`를 실행하면 준비물, 설정, 포트, 연결별 상태와 해결 방법을 한 줄씩 보여 줍니다(모델 호출 없음). `--live`를 붙이면 연결마다 짧은 테스트 요청을 실제로 보내며(사용량 발생), `--report`는 문제 제보용 요약(사용자 이름과 비밀 값 자동 마스킹)을 출력합니다.
 - **구독 로그인 파일:** Pi 로그인으로 발급된 자격은 런타임 폴더의 `pi-auth.json`에 평문으로 저장됩니다. 런타임 폴더는 공유하거나 원격에 올리지 마세요.
-- **선택 기능:** AGY 구독 우선(`routing.agyFirst`), Claude Code CLI 구독 우선(`routing.claudeCliFirst`), 주간 잔여 20% 자동 인계(`routing.quotaReserveRatio`), Copilot 우선(`routing.copilotFirst`), Cloudflare Worker 경유, Vertex 경로 전환, 같은 모델의 다른 연결 전환은 [선택 기능](../안내/연결/선택%20기능.md)에 정리되어 있습니다.
+- **선택 기능:** AGY 구독 우선(`routing.agyFirst`), Claude Code CLI 구독 우선(`routing.claudeCliFirst`), Claude 워커의 Chrome 연결(`routing.claudeChrome`), 주간 잔여 20% 자동 인계(`routing.quotaReserveRatio`), Copilot 우선(`routing.copilotFirst`), Cloudflare Worker 경유, Vertex 경로 전환, 같은 모델의 다른 연결 전환은 [선택 기능](../안내/연결/선택%20기능.md)에 정리되어 있습니다.
 - **모델 추가:** `settings/models.json`에 Pi의 `models.json` 형식으로 추가합니다. 변경 후 서버와 Pi 콘솔을 다시 시작해야 목록에 반영됩니다.
 
 ### 모델에 전달되는 컨텍스트

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
-import {runClaude,nativeExecutionEnvironment} from '../src/claude-runtime.mjs';
+import {runClaude,nativeExecutionEnvironment,chromeAllowedTools} from '../src/claude-runtime.mjs';
 import {longOperationFetch} from '../src/long-operation-http.mjs';
 
 test('native Claude disables MCP idle cutoff and a cancelled bridge request stops only that tool',async t=>{
@@ -33,4 +33,23 @@ test('native output limit never becomes successful completion and partial stream
  const spawnProcess=()=>{const child=new EventEmitter();Object.assign(child,{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough(),exitCode:0,killed:false});queueMicrotask(()=>{for(const event of [{type:'stream_event',event:{delta:{type:'text_delta',text:'preserved partial'}}},{type:'stream_event',event:{delta:{stop_reason:'max_tokens'}}},{type:'result',is_error:false,result:'preserved partial',session_id:'33333333-3333-3333-3333-333333333333'}])child.stdout.write(JSON.stringify(event)+'\n');});return child;};
  await assert.rejects(runClaude({worker:{id:'fixture',model:'claude-opus-5-5'},project:{path:root},runtimeDir:root,promptText:'fixture',message:'fixture',spawnProcess,onEvent:e=>events.push(e)}),/output limit reached/);
  assert.ok(events.some(e=>e.type==='output'&&e.delta==='preserved partial'));assert.ok(events.some(e=>e.type==='usage'&&e.stopReason==='length'));
+});
+
+test('the Chrome connection is given to the Claude CLI only when the setting turns it on',async t=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'ade-claude-chrome-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const launch=async extra=>{let seen;const spawnProcess=(_exe,args)=>{seen=args;const child=new EventEmitter();Object.assign(child,{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough(),exitCode:0,killed:false});queueMicrotask(()=>{child.stdout.write(JSON.stringify({type:'result',is_error:false,result:'done',session_id:'44444444-4444-4444-4444-444444444444'})+'\n');child.stdout.end();child.emit('close',0);});return child;};
+  await runClaude({worker:{id:'fixture',model:'claude-opus-5-5'},project:{path:root},runtimeDir:root,promptText:'fixture',message:'fixture',spawnProcess,...extra});return {args:seen,allowed:seen[seen.indexOf('--allowedTools')+1].split(',')};};
+ const off=await launch({chrome:false});
+ assert.ok(off.args.includes('--no-chrome')&&!off.args.includes('--chrome'));assert.ok(!off.allowed.some(name=>name.includes('chrome')));
+ const on=await launch({chrome:true});
+ assert.ok(on.args.includes('--chrome')&&!on.args.includes('--no-chrome'));assert.ok(on.allowed.includes('mcp__claude-in-chrome'));
+ // 'read'는 읽는 도구만 이름으로 허용한다. 서버 전체 허용과 조작 도구는 들어가지 않는다.
+ const read=await launch({chrome:'read'}),browser=read.allowed.filter(name=>name.includes('chrome'));
+ assert.ok(read.args.includes('--chrome'));assert.ok(browser.includes('mcp__claude-in-chrome__read_network_requests')&&browser.includes('mcp__claude-in-chrome__get_page_text'));
+ assert.ok(!browser.includes('mcp__claude-in-chrome'));assert.ok(!browser.some(name=>/__(computer|form_input|javascript_tool|browser_batch|file_upload|upload_image)$/.test(name)));
+ assert.deepEqual(chromeAllowedTools(false),[]);assert.deepEqual(chromeAllowedTools(undefined),[]);
+ // 다른 MCP 서버는 여전히 싣지 않는다.
+ assert.ok(on.args.includes('--strict-mcp-config'));
+ // 설정을 적지 않은 설치(테스트용 설정)는 꺼져 있다.
+ assert.ok((await launch({})).args.includes('--no-chrome'));
 });
