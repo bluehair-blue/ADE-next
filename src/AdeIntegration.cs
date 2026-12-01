@@ -2,7 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text;
 
-namespace CodexNext;
+namespace AdeNext;
 
 sealed record AdeIntegration(string AppRoot, string MonitorUrl, string Launcher, string? Project, string RuntimeDir)
 {

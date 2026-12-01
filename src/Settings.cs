@@ -2,7 +2,7 @@ using System.Collections;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-namespace CodexNext;
+namespace AdeNext;
 
 // settings/settings.json에서 위젯이 쓰는 값만 읽는다. 규칙은 ADE/src/settings.mjs, Settings.ps1과 같다(환경변수 → settings.json → 기본값).
 // Monitor: null(주 모니터), 번호(장치 이름 \\.\DISPLAYn의 n) 또는 장치 이름. TodoSource: 할 일 파일의 전체 경로(없으면 할 일 영역을 그리지 않는다).
@@ -18,7 +18,7 @@ sealed record WidgetSettings(string? SettingsDir, string RuntimeDir, int Port, s
     internal static WidgetSettings Read(string root,IDictionary env)
     {
         string? Env(string name) => env[name] as string is { Length: >0 } value ? value : null;
-        var dir=Env("CODEXNEXT_SETTINGS_DIR") is { } named ? ExpandPath(root,named,env) : Path.Combine(root,"settings");
+        var dir=Env("ADE_SETTINGS_DIR") is { } named ? ExpandPath(root,named,env) : Path.Combine(root,"settings");
         var file=Path.Combine(dir,"settings.json");
         JsonElement settings=default;
         if(File.Exists(file)){

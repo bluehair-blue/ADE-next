@@ -41,14 +41,14 @@ test('tests never read the real .env unless a file is named',t=>{
 
 test('settings/.env and the ADE .env are both read and settings/ wins on the same name',t=>{
  const dir=tempRoot(t);fs.writeFileSync(path.join(dir,'.env'),'SHARED=from-settings\nONLY_SETTINGS=yes\n');
- const env={CODEXNEXT_SETTINGS_DIR:dir,KEPT:'from-environment'};
+ const env={ADE_SETTINGS_DIR:dir,KEPT:'from-environment'};
  assert.deepEqual(envFiles(env),[path.join(dir,'.env'),defaultEnvFile]);
  assert.deepEqual(envFiles({...env,NODE_TEST_CONTEXT:'child-v8'}),[path.join(dir,'.env')]);
  const ade=path.join(tempRoot(t),'.env');fs.writeFileSync(ade,'SHARED=from-ade\nONLY_ADE=yes\nKEPT=from-file\n');
  // 실제 ADE/.env 대신 임시 파일을 envFiles의 순서대로 한 번에 읽힌다. 앞의 없는 파일은 건너뛴다.
  const result=loadEnvFile({files:[path.join(dir,'missing.env'),path.join(dir,'.env'),ade],env});
  assert.deepEqual(result.files,[path.join(dir,'.env'),ade]);assert.deepEqual(result.loaded.toSorted(),['ONLY_ADE','ONLY_SETTINGS','SHARED']);
- assert.deepEqual(env,{CODEXNEXT_SETTINGS_DIR:dir,KEPT:'from-environment',SHARED:'from-settings',ONLY_SETTINGS:'yes',ONLY_ADE:'yes'});
+ assert.deepEqual(env,{ADE_SETTINGS_DIR:dir,KEPT:'from-environment',SHARED:'from-settings',ONLY_SETTINGS:'yes',ONLY_ADE:'yes'});
 });
 
 // 서버를 운영과 같은 방식(node src/server.mjs)으로 띄워 Claude 공급자가 어느 경로로 잡히는지 본다. 모델은 호출하지 않는다.
@@ -79,6 +79,6 @@ test('a server started with a key in the env file routes Claude through the Pi p
 test('a connection set to claude-cli runs the installed Claude Code without a key',async t=>{
  const settings=tempRoot(t);
  fs.writeFileSync(path.join(settings,'settings.json'),JSON.stringify({connections:[{id:'claude',provider:'anthropic',model:'claude-opus-5-5',transport:'claude-cli'}]}));
- const claude=await claudeProvider(t,undefined,{CODEXNEXT_SETTINGS_DIR:settings,ADE_CLAUDE_EXE:process.execPath});
+ const claude=await claudeProvider(t,undefined,{ADE_SETTINGS_DIR:settings,ADE_CLAUDE_EXE:process.execPath});
  assert.equal(claude.transport,'official-claude-cli');assert.equal(claude.authSource,'official_claude_cli_login');assert.equal(claude.available,true);
 });

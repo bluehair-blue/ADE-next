@@ -1,4 +1,4 @@
-﻿param([string]$TestDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('codexnext-usage-qa-' + [Guid]::NewGuid().ToString('N'))))
+﻿param([string]$TestDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('adenext-usage-qa-' + [Guid]::NewGuid().ToString('N'))))
 # Keep existing runtime and data paths rooted at the project after moving this test.
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $ErrorActionPreference='Stop'

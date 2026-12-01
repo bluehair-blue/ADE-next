@@ -5,7 +5,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 
-namespace CodexNext;
+namespace AdeNext;
 
 // SessionId는 열 세션의 ID다.
 sealed record MonitorRequest(string TargetType, string? ProjectId, string? SessionId, string RequestId)
@@ -27,8 +27,8 @@ sealed class MonitorPipe
     internal MonitorPipe(string? dataDirectory)
     {
         var scope=dataDirectory is null?"":"."+Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(dataDirectory.ToUpperInvariant())))[..16];
-        MutexName=@"Local\CodexNextDesktopWidget"+scope;
-        Name="CodexNext.Monitor."+WindowsIdentity.GetCurrent().User!.Value+"."+Process.GetCurrentProcess().SessionId+scope;
+        MutexName=@"Local\AdeNextDesktopWidget"+scope;
+        Name="AdeNext.Monitor."+WindowsIdentity.GetCurrent().User!.Value+"."+Process.GetCurrentProcess().SessionId+scope;
     }
     static async Task<T> Read<T>(Stream pipe,CancellationToken ct)
     {

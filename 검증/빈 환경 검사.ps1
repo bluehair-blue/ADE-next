@@ -1,14 +1,12 @@
 ﻿# 지인의 PC처럼 다른 도구의 로그인도 settings/도 없는 상태에서 ADE가 검사를 통과하고 켜지는지 본다.
 # 커밋된 상태(HEAD)를 임시 폴더에 복제하므로 미커밋 변경은 검사하지 않는다.
-# 복제하는 것: -Source로 준 저장소(내보낸 한 벌 등). 없으면 이 저장소이고, ADE가 따로 저장소인 개발 폴더에서는 ADE도 따로 복제한다.
+# 복제하는 것: -Source로 준 저장소(내보낸 한 벌 등). 없으면 이 저장소다.
 # 실행: powershell -NoProfile -File "검증\빈 환경 검사.ps1" [-Source <저장소 폴더>] [-Keep]. 몇 분 걸린다. 운영 서버와 런타임은 건드리지 않는다.
 param([string]$Source, [switch]$Keep)
 $ErrorActionPreference = 'Stop'
 $widgetRoot = if ($Source) { [IO.Path]::GetFullPath($Source) } else { [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')) }
-$adeSource = Join-Path $widgetRoot 'ADE'
-$adeSeparate = Test-Path -LiteralPath (Join-Path $adeSource '.git')
 # 임시 폴더(%TEMP%) 안에 두면 명령 차단 검사기가 그 안의 삭제를 통과시켜 검사기 검사가 틀어진다. 지인도 임시 폴더에 설치하지 않는다.
-$work = Join-Path $env:LOCALAPPDATA ('codexnext-empty-check\' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$work = Join-Path $env:LOCALAPPDATA ('adenext-empty-check\' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $logs = Join-Path $work 'logs'
 $repo = Join-Path $work 'repo'
 $ade = Join-Path $repo 'ADE'
@@ -57,7 +55,6 @@ try {
 
     Invoke-Step '복제' {
         Invoke-Logged 'clone-widget' 'git' @('clone', '--quiet', $widgetRoot, $repo) $work
-        if ($adeSeparate) { Invoke-Logged 'clone-ade' 'git' @('clone', '--quiet', $adeSource, $ade) $work }
         if (!(Test-Path -LiteralPath (Join-Path $ade 'package.json'))) { throw '복제본에 ADE가 없습니다.' }
         if (Test-Path -LiteralPath (Join-Path $repo 'settings')) { throw '복제본에 settings/가 있습니다. Git에서 빠져 있어야 합니다.' }
     }
@@ -71,7 +68,7 @@ try {
     $env:npm_config_cache = $npmCache; $env:PLAYWRIGHT_BROWSERS_PATH = $browsers; $env:NUGET_PACKAGES = $nugetPackages
     # 빌드가 남겨 두는 컴파일러 서버와 MSBuild 노드를 띄우지 않는다. Start-Process -Wait가 남은 자손까지 기다려 설치 단계가 10분 넘게 멈췄다.
     $env:UseSharedCompilation = 'false'; $env:MSBUILDDISABLENODEREUSE = '1'
-    foreach ($name in @('ADE_RUNTIME_DIR', 'ADE_PORT', 'ADE_LIBRARY_ROOT', 'ADE_MCP_CONFIG', 'ADE_ENV_FILE', 'ADE_GCP_CONFIG', 'CODEXNEXT_SETTINGS_DIR', 'NODE_TEST_CONTEXT',
+    foreach ($name in @('ADE_RUNTIME_DIR', 'ADE_PORT', 'ADE_LIBRARY_ROOT', 'ADE_MCP_CONFIG', 'ADE_ENV_FILE', 'ADE_GCP_CONFIG', 'ADE_SETTINGS_DIR', 'NODE_TEST_CONTEXT',
             'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_WORKSPACE_ID', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'OPENAI_API_KEY',
             'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION', 'GITHUB_TOKEN', 'GH_TOKEN', 'COPILOT_GITHUB_TOKEN')) {
         Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
@@ -81,10 +78,10 @@ try {
     $install = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $repo 'Install.ps1'), '-NoStartup', '-NoStart', '-SkipBrowser')
     Invoke-Step '설치' {
         Invoke-Logged 'install' 'powershell.exe' ($install + '-Build') $repo
-        foreach ($path in @('settings\settings.json', 'settings\.env', 'data', 'ADE\node_modules', 'ADE\native\desktop\bin\Release\net10.0-windows\AdeDesktop.exe', 'app\CodexNext.exe')) {
+        foreach ($path in @('settings\settings.json', 'settings\.env', 'data', 'ADE\node_modules', 'ADE\native\desktop\bin\Release\net10.0-windows\AdeDesktop.exe', 'app\AdeNext.exe')) {
             if (!(Test-Path -LiteralPath (Join-Path $repo $path))) { throw "설치 뒤에 $path가 없습니다." }
         }
-        $read = (& (Join-Path $repo 'app\CodexNext.exe') --print-settings | Out-String) | ConvertFrom-Json
+        $read = (& (Join-Path $repo 'app\AdeNext.exe') --print-settings | Out-String) | ConvertFrom-Json
         if ($read.ade.source -ne 'settings' -or $read.ade.appRoot -ne $ade -or $read.runtimeDir -ne (Join-Path $repo 'runtime')) { throw "위젯이 설정에서 ADE 위치를 얻지 못했습니다: $($read | ConvertTo-Json -Compress)" }
     }
     # 다시 돌리면 이미 된 일을 건너뛰고 고친 설정을 덮지 않는다.
@@ -146,12 +143,12 @@ try {
         foreach ($dir in @((Join-Path $first 'alpha'), (Join-Path $first 'group\beta'), (Join-Path $second 'gamma'), $settingsTwo)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         $settingsJson = [ordered]@{ projects = [ordered]@{ roots = @([ordered]@{ path = $first; category = 'first'; nested = @('group') }, [ordered]@{ path = $second }) } } | ConvertTo-Json -Depth 6
         [IO.File]::WriteAllText((Join-Path $settingsTwo 'settings.json'), $settingsJson, [Text.UTF8Encoding]::new($false))
-        $priorSettingsDir = $env:CODEXNEXT_SETTINGS_DIR; $env:CODEXNEXT_SETTINGS_DIR = $settingsTwo
+        $priorSettingsDir = $env:ADE_SETTINGS_DIR; $env:ADE_SETTINGS_DIR = $settingsTwo
         try {
             $url = Start-AdeServer 'server-two' (Join-Path $work 'runtime-two')
             $found = @((Invoke-RestMethod "$url/api/state" -TimeoutSec 5).projects | ForEach-Object { "$($_.category):$(Split-Path -Leaf $_.path)" } | Sort-Object)
             Stop-AdeServer $url
-        } finally { $env:CODEXNEXT_SETTINGS_DIR = $priorSettingsDir }
+        } finally { $env:ADE_SETTINGS_DIR = $priorSettingsDir }
         $expected = @('first:alpha', 'group:beta', 'second:gamma')
         if (($found -join ',') -ne ($expected -join ',')) { throw "폴더 목록으로 찾은 프로젝트가 다릅니다: $($found -join ', ')" }
         $script:twoFolders = $found

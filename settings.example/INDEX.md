@@ -33,7 +33,7 @@ Rename-Item settings\.env.example .env
 | `projects.notes` | 시스템 프롬프트에 포함할 작업 공간 설명 한 단락 | 비움 |
 | `projects.indexSkip` | 프롬프트의 프로젝트 폴더 목록에서 제외할 폴더 이름(`node_modules`, `.git`, `.env` 등은 항상 제외) | 비움 |
 | `widget.font` | 위젯 글꼴 이름. 설치되어 있지 않으면 맑은 고딕을 사용합니다 | 비움 (Noto Sans KR, 없으면 맑은 고딕) |
-| `widget.monitor` | 위젯을 표시할 모니터. `"primary"`(주 모니터), 번호(`2`는 `\\.\DISPLAY2`), 또는 장치 이름을 받습니다. 없는 모니터를 적으면 주 모니터에 표시합니다. 장치 이름은 `app\CodexNext.exe --print-settings`의 `screens`에서 확인할 수 있으며, 변경 후 위젯을 다시 시작해야 적용됩니다 | `primary` |
+| `widget.monitor` | 위젯을 표시할 모니터. `"primary"`(주 모니터), 번호(`2`는 `\\.\DISPLAY2`), 또는 장치 이름을 받습니다. 없는 모니터를 적으면 주 모니터에 표시합니다. 장치 이름은 `app\AdeNext.exe --print-settings`의 `screens`에서 확인할 수 있으며, 변경 후 위젯을 다시 시작해야 적용됩니다 | `primary` |
 | `widget.todo.source` | '오늘의 할 일' JSON 파일 경로. 비우면 할 일 영역을 표시하지 않습니다([할 일 형식](../안내/할%20일%20형식.md)) | 비움 |
 | `widget.usage` | 사용량 막대 목록. 항목마다 `id`(`data/usage-<id>.json`), `label`(표시 이름), 선택 `link`(클릭 시 열 URL)를 적습니다. 비우면 사용량 영역을 표시하지 않습니다 | 비움 |
 
@@ -52,7 +52,7 @@ Rename-Item settings\.env.example .env
 
 - 상대 경로는 저장소 루트를 기준으로 해석하며, `~`와 `%USERPROFILE%` 같은 환경변수를 사용할 수 있습니다.
 - 환경변수 `ADE_RUNTIME_DIR`, `ADE_PORT`, `ADE_LIBRARY_ROOT`, `ADE_MCP_CONFIG`가 설정되어 있으면 `settings.json`보다 우선합니다.
-- `settings/` 폴더 위치 자체는 `CODEXNEXT_SETTINGS_DIR` 환경변수로 바꿀 수 있습니다.
+- `settings/` 폴더 위치 자체는 `ADE_SETTINGS_DIR` 환경변수로 바꿀 수 있습니다.
 - 알 수 없는 키는 무시됩니다.
 
 ## 연결과 라우팅

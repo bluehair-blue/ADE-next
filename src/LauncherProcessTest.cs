@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 
-namespace CodexNext;
+namespace AdeNext;
 
 static class LauncherProcessTest
 {

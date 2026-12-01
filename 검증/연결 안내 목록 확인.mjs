@@ -28,7 +28,7 @@ for(const [name,{env={},settings={},models}] of cases){
  const dir=fs.mkdtempSync(path.join(root,'s-'));
  fs.writeFileSync(path.join(dir,'settings.json'),JSON.stringify({runtimeDir:path.join(dir,'runtime'),port:47999,...settings}));
  if(models)fs.writeFileSync(path.join(dir,'models.json'),JSON.stringify(models));
- const result=await promisify(execFile)(process.execPath,['src/doctor.mjs'],{cwd:appRoot,env:{...base,USERPROFILE:home,HOME:home,APPDATA:path.join(home,'AppData','Roaming'),LOCALAPPDATA:path.join(home,'AppData','Local'),CODEXNEXT_SETTINGS_DIR:dir,ADE_ENV_FILE:path.join(root,'none.env'),...env},windowsHide:true,timeout:120000}).catch(error=>error);
+ const result=await promisify(execFile)(process.execPath,['src/doctor.mjs'],{cwd:appRoot,env:{...base,USERPROFILE:home,HOME:home,APPDATA:path.join(home,'AppData','Roaming'),LOCALAPPDATA:path.join(home,'AppData','Local'),ADE_SETTINGS_DIR:dir,ADE_ENV_FILE:path.join(root,'none.env'),...env},windowsHide:true,timeout:120000}).catch(error=>error);
  const lines=String(result.stdout||'').split('\n').filter(line=>/연결/.test(line));
  console.log(`## ${name}\n${lines.join('\n')}\n`);
 }

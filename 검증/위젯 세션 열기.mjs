@@ -1,5 +1,5 @@
 // 위젯이 ADE 관제와 저장된 세션을 한 창으로 열고, 작업방 요청은 거절하는지 실제 프로세스로 검사한다 (Pi 중심 협의 통합 7단계).
-// 실행: 프로젝트 루트에서 dotnet build src/CodexNext.csproj -c Release 뒤 node "검증/위젯 세션 열기.mjs"
+// 실행: 프로젝트 루트에서 dotnet build src/AdeNext.csproj -c Release 뒤 node "검증/위젯 세션 열기.mjs"
 // 임시 폴더에 위젯 실행 파일을 복사해 따로 띄운다(--data-directory로 운영 위젯과 파이프·뮤텍스가 분리된다).
 // 위젯은 지인의 설치처럼 settings/settings.json의 포트·런타임과 <루트>/ADE로 관제를 찾는다(data/ade-integration.json 없음).
 // 화면에 위젯 관제 창이 실제로 뜬다. 끝나면 임시 복사본의 프로세스만 종료한다.
@@ -16,7 +16,7 @@ import {createApp} from '../ADE/src/server.mjs';
 
 const exec=promisify(execFile),repo=path.resolve(import.meta.dirname,'..');
 const tmp=fs.realpathSync(os.tmpdir()),root=fs.mkdtempSync(path.join(tmp,'codex-session-'));
-const data=path.join(root,'data'),app=path.join(root,'app'),exe=path.join(app,'CodexNext.exe'),adeRoot=path.join(root,'ADE'),started=path.join(adeRoot,'server-started.txt');
+const data=path.join(root,'data'),app=path.join(root,'app'),exe=path.join(app,'AdeNext.exe'),adeRoot=path.join(root,'ADE'),started=path.join(adeRoot,'server-started.txt');
 const write=(name,value)=>fs.writeFileSync(path.join(root,name),JSON.stringify(value));
 const ps=script=>exec('powershell.exe',['-NoProfile','-Command',script],{windowsHide:true});
 // 임시 복사본을 실행 중인 프로세스만 센다.
@@ -43,7 +43,7 @@ try{
   const socket=net.createServer();socket.listen(0,'127.0.0.1');await once(socket,'listening');
   const port=socket.address().port;await new Promise(resolve=>socket.close(resolve));
   const env={...process.env,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+port};
-  for(const name of ['ADE_PORT','ADE_RUNTIME_DIR','CODEXNEXT_SETTINGS_DIR'])delete env[name];
+  for(const name of ['ADE_PORT','ADE_RUNTIME_DIR','ADE_SETTINGS_DIR'])delete env[name];
   async function send(type,id,requestId,projectId=project.id){
     const args=['--data-directory',data,'--target-type',type,'--request-id',requestId];
     if(projectId)args.push('--project-id',projectId);

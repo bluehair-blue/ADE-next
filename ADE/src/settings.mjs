@@ -16,9 +16,9 @@ export function expandPath(value,env=process.env){
  return path.resolve(repoRoot,text);
 }
 
-// node --test로 도는 검사와 그 자식 프로세스는 CODEXNEXT_SETTINGS_DIR을 받지 않으면 사용자의 설정을 읽지 않는다.
+// node --test로 도는 검사와 그 자식 프로세스는 ADE_SETTINGS_DIR을 받지 않으면 사용자의 설정을 읽지 않는다.
 export function settingsDir(env=process.env){
- if(env.CODEXNEXT_SETTINGS_DIR)return expandPath(env.CODEXNEXT_SETTINGS_DIR,env);
+ if(env.ADE_SETTINGS_DIR)return expandPath(env.ADE_SETTINGS_DIR,env);
  return env.NODE_TEST_CONTEXT?null:path.join(repoRoot,'settings');
 }
 

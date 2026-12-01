@@ -27,7 +27,7 @@ test('the report hides the home folder in any letter case, the user name and the
 test('with no settings and no login the check ends 0, lists what is missing and never prints a value from .env',{timeout:120000},async t=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'ade-doctor-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
  const envFile=path.join(root,'test.env');fs.writeFileSync(envFile,'MY_PRIVATE_TOKEN=do-not-print-me\n');
- const {stdout,code}=await doctor(minimalEnv({CODEXNEXT_SETTINGS_DIR:path.join(root,'settings'),ADE_RUNTIME_DIR:path.join(root,'runtime'),ADE_PORT:String(await freePort()),ADE_ENV_FILE:envFile}));
+ const {stdout,code}=await doctor(minimalEnv({ADE_SETTINGS_DIR:path.join(root,'settings'),ADE_RUNTIME_DIR:path.join(root,'runtime'),ADE_PORT:String(await freePort()),ADE_ENV_FILE:envFile}));
  assert.equal(code,0);
  assert.match(stdout,/✖ 연결: 쓸 수 있는 연결이 없습니다\./);assert.match(stdout,/npm run login/);
  assert.match(stdout,/✔ 포트: \d+: 비어 있음/);assert.match(stdout,/! 프로젝트 폴더: 없음/);assert.match(stdout,/\.env: .*1개 이름을 읽음/);
@@ -37,9 +37,9 @@ test('with no settings and no login the check ends 0, lists what is missing and 
 test('a broken settings file ends the check with 1 and names the problem, and a missing Vertex key file is named',{timeout:120000},async t=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'ade-doctor-bad-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
  const settings=path.join(root,'settings');fs.mkdirSync(settings);fs.writeFileSync(path.join(settings,'settings.json'),'{"port":"abc"}');
- const broken=await doctor(minimalEnv({CODEXNEXT_SETTINGS_DIR:settings,ADE_RUNTIME_DIR:path.join(root,'runtime'),ADE_ENV_FILE:path.join(root,'none.env')}));
+ const broken=await doctor(minimalEnv({ADE_SETTINGS_DIR:settings,ADE_RUNTIME_DIR:path.join(root,'runtime'),ADE_ENV_FILE:path.join(root,'none.env')}));
  assert.equal(broken.code,1);assert.match(broken.stdout,/✖ 설정: .*포트/);
  fs.writeFileSync(path.join(settings,'settings.json'),JSON.stringify({projects:{roots:[path.join(root,'not-there')]}}));
- const missing=await doctor(minimalEnv({CODEXNEXT_SETTINGS_DIR:settings,ADE_RUNTIME_DIR:path.join(root,'runtime'),ADE_PORT:String(await freePort()),ADE_ENV_FILE:path.join(root,'none.env'),GOOGLE_APPLICATION_CREDENTIALS:path.join(root,'no-key.json')}));
+ const missing=await doctor(minimalEnv({ADE_SETTINGS_DIR:settings,ADE_RUNTIME_DIR:path.join(root,'runtime'),ADE_PORT:String(await freePort()),ADE_ENV_FILE:path.join(root,'none.env'),GOOGLE_APPLICATION_CREDENTIALS:path.join(root,'no-key.json')}));
  assert.equal(missing.code,0);assert.match(missing.stdout,/✖ Vertex 키 파일: .*no-key\.json/);assert.match(missing.stdout,/! 프로젝트 폴더: .*not-there \(없음\)/);
 });

@@ -82,7 +82,7 @@ test('the policyFile in settings.json reaches the prompt and a broken one stops 
  const policy=path.join(root,'AGENTS.md'),settings=path.join(root,'settings');fs.mkdirSync(settings);
  fs.writeFileSync(path.join(settings,'settings.json'),JSON.stringify({policyFile:policy}));
  const code=`import('./src/prompt.mjs').then(({buildPrompt})=>{try{process.stdout.write(buildPrompt({libraryRoot:${JSON.stringify(root)},project:{name:'Fixture',path:${JSON.stringify(root)}},worker:{id:'w',name:'W',role:'worker'}}));}catch(error){process.stdout.write('ERROR '+error.message);}})`;
- const run=()=>new Promise((resolve,reject)=>execFile(process.execPath,['-e',code],{cwd:path.resolve(import.meta.dirname,'..'),env:{...process.env,CODEXNEXT_SETTINGS_DIR:settings},windowsHide:true},(error,stdout)=>error?reject(error):resolve(stdout)));
+ const run=()=>new Promise((resolve,reject)=>execFile(process.execPath,['-e',code],{cwd:path.resolve(import.meta.dirname,'..'),env:{...process.env,ADE_SETTINGS_DIR:settings},windowsHide:true},(error,stdout)=>error?reject(error):resolve(stdout)));
  fs.writeFileSync(policy,'<!-- BEGIN HUMAN FOLDER ORGANIZATION -->\nSettings policy text\n<!-- END HUMAN FOLDER ORGANIZATION -->');
  assert.ok((await run()).startsWith('<!-- BEGIN HUMAN FOLDER ORGANIZATION -->\nSettings policy text\n<!-- END HUMAN FOLDER ORGANIZATION -->\n\nWorkspace root:'));
  fs.writeFileSync(policy,'no markers');

@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace CodexNext;
+namespace AdeNext;
 
 record UsageWindow(string Label, double UsedPercent, string? ResetAt = null, string? ResetLabel = null);
 record UsageReading(int SchemaVersion, string Provider, string Kind, string Status, string ObservedAt,

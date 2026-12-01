@@ -96,7 +96,7 @@ test('the 2-column monitor and 3-tab debug screen show threads, tools, request o
 
   const at = new Date().toISOString();
   const state = {
-    projects: [{ id: 'p0', name: 'CodexNext', path: '/projects/CodexNext' }],
+    projects: [{ id: 'p0', name: 'AdeNext', path: '/projects/AdeNext' }],
     seq: 9,
     artifacts: [],
     providers: [{ id: 'gpt', name: 'GPT', configured: true }],

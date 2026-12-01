@@ -1,7 +1,7 @@
 ﻿using System.Diagnostics;
 using System.Drawing.Drawing2D;
 
-namespace CodexNext;
+namespace AdeNext;
 
 sealed partial class Widget
 {

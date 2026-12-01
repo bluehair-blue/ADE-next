@@ -9,9 +9,9 @@ $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath($PSScriptRoot)
 $ade = Join-Path $root 'ADE'
 $app = Join-Path $root 'app'
-$widgetExe = Join-Path $app 'CodexNext.exe'
+$widgetExe = Join-Path $app 'AdeNext.exe'
 $helperExe = Join-Path $ade 'native\desktop\bin\Release\net10.0-windows\AdeDesktop.exe'
-$releaseAsset = 'CodexNext-widget.zip'
+$releaseAsset = 'AdeNext-widget.zip'
 
 function Write-Step([string]$Text) { Write-Host "`n== $Text" -ForegroundColor Cyan }
 function Test-Command([string]$Name) { [bool](Get-Command $Name -ErrorAction SilentlyContinue) }
@@ -109,19 +109,21 @@ New-Item -ItemType Directory -Force -Path (Join-Path $root 'data') | Out-Null
 Write-Host (Join-Path $root 'data')
 
 Write-Step '위젯 실행 파일'
+. (Join-Path $root 'Widget-Task.ps1')
+Stop-LegacyWidget
 if ($Build) {
-    $running = Get-Process -Name CodexNext -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $widgetExe }
+    $running = Get-Process -Name AdeNext -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $widgetExe }
     if ($running) { throw "위젯이 켜져 있어 교체할 수 없습니다. 먼저 .\Stop-Widget.ps1로 끄세요." }
-    Invoke-Checked '위젯 빌드' { dotnet publish (Join-Path $root 'src\CodexNext.csproj') -c Release -o $app --nologo }
+    Invoke-Checked '위젯 빌드' { dotnet publish (Join-Path $root 'src\AdeNext.csproj') -c Release -o $app --nologo }
 } elseif (Test-Path -LiteralPath $widgetExe) { Write-Host "있음: $widgetExe" }
 else {
-    $temp = Join-Path ([IO.Path]::GetTempPath()) ('codexnext-widget-' + [guid]::NewGuid().ToString('N'))
+    $temp = Join-Path ([IO.Path]::GetTempPath()) ('adenext-widget-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $temp | Out-Null
     try {
         Invoke-Checked "Release에서 $releaseAsset 받기" { gh release download --repo $repo --pattern $releaseAsset --dir $temp }
         Expand-Archive -LiteralPath (Join-Path $temp $releaseAsset) -DestinationPath $app -Force
     } finally { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
-    if (!(Test-Path -LiteralPath $widgetExe)) { throw "$releaseAsset 안에 CodexNext.exe가 없습니다." }
+    if (!(Test-Path -LiteralPath $widgetExe)) { throw "$releaseAsset 안에 AdeNext.exe가 없습니다." }
 }
 # 5.1은 스크립트 블록 안의 창 프로그램(WinExe)을 파이프로 받지 않으면 기다리지 않고 출력도 버린다.
 $printed = (Invoke-Quiet { & $widgetExe --print-settings | Out-String }).Out

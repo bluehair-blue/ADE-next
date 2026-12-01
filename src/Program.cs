@@ -3,7 +3,7 @@ using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
-namespace CodexNext;
+namespace AdeNext;
 
 // 할 일 파일의 형식은 review-schema.json과 안내/할 일 형식.md에 있다. Parse를 거친 뒤에는 Status, CodexActions, Limitations가 비어 있지 않다.
 record ActionItem(string Project, string Action, string? Reason, string Status, string? Confidence,

@@ -1,7 +1,6 @@
 # ADE Next
 
-Windows 바탕화면 오른쪽에 고정되는 작은 위젯과, 프로젝트마다 여러 AI 모델에게 작업을 맡기고 진행 상황을 한눈에 보는 ADE를 하나로 묶은 도구입니다. 위젯의 **작업 시작**을 누르면 지시를 내리는 Pi 콘솔과 진행을 보는 관제 창이 함께 열립니다. 모델은 각자 본인 계정(구독 로그인, API 키, 클라우드, 로컬 모델)으로 연결해 사용합니다. 일부 폴더와 실행 파일 이름(`CodexNext.exe`)은 이전 명칭을 그대로 유지하고 있습니다.
-
+Windows 바탕화면 오른쪽에 고정되는 작은 위젯과, 프로젝트마다 여러 AI 모델에게 작업을 맡기고 진행 상황을 한눈에 보는 ADE를 하나로 묶은 도구입니다. 위젯의 **작업 시작**을 누르면 지시를 내리는 Pi 콘솔과 진행을 보는 관제 창이 함께 열립니다. 모델은 각자 본인 계정(구독 로그인, API 키, 클라우드, 로컬 모델)으로 연결해 사용합니다.
 ## 준비물
 
 `Install.ps1`이 먼저 환경을 점검하며, 빠진 항목이 있으면 설치 명령을 안내하고 중단합니다(자동으로 설치하지 않습니다).
@@ -39,8 +38,8 @@ Windows 바탕화면 오른쪽에 고정되는 작은 위젯과, 프로젝트마
    - 준비물 확인
    - `settings/`가 없으면 `settings.example/`의 `settings.json`, `mcp-config.toml`, `.env.example`(→ `.env`) 복사
    - `ADE`에서 `npm ci` 실행 및 화면 조작 도우미 빌드(Playwright 브라우저는 설치 여부를 물은 뒤 진행)
-   - 위젯 실행 파일(`app/CodexNext.exe`)이 없으면 Release에서 `CodexNext-widget.zip` 내려받기
-   - 로그인 자동 시작(Windows 예약 작업 `Codex Next Widget`) 등록 후 위젯 실행
+   - 위젯 실행 파일(`app/AdeNext.exe`)이 없으면 Release에서 `AdeNext-widget.zip` 내려받기
+   - 로그인 자동 시작(Windows 예약 작업 `ADE Next Widget`) 등록 후 위젯 실행
 
    주요 옵션:
    - `-Build`: Release에서 내려받지 않고 .NET 10 SDK로 위젯을 직접 빌드합니다.
@@ -80,7 +79,7 @@ Windows 바탕화면 오른쪽에 고정되는 작은 위젯과, 프로젝트마
 ## 문제가 생기면
 
 1. `ADE` 폴더에서 `npm run doctor`를 실행하면 준비물, 설정, 포트, 연결별 상태와 해결 방법을 한 줄씩 확인할 수 있습니다.
-2. 위젯이 실제로 읽은 설정은 `app\CodexNext.exe --print-settings`로 확인합니다.
+2. 위젯이 실제로 읽은 설정은 `app\AdeNext.exe --print-settings`로 확인합니다.
 3. 문제를 제보할 때는 GitHub Issue에 아래 명령의 출력을 붙여 넣어 주세요. 사용자 이름과 비밀 값은 자동으로 가려집니다. API 키, 토큰, `settings/.env`, 런타임 폴더의 `pi-auth.json`은 절대 공유하지 마세요.
 
    ```powershell
@@ -110,6 +109,8 @@ Windows 바탕화면 오른쪽에 고정되는 작은 위젯과, 프로젝트마
 
 5. ADE 서버가 실행 중이었다면 `ADE\restart-ade.cmd`로 다시 시작합니다.
 
+`v0.1.0`에서 올라올 때: 위젯 실행 파일과 예약 작업의 이름이 `CodexNext.exe`, `Codex Next Widget`에서 `AdeNext.exe`, `ADE Next Widget`으로 바뀌었습니다. 4단계의 설치 스크립트가 예전 이름의 예약 작업과 실행 파일을 지우고 새 이름으로 등록합니다. 설정 폴더 위치를 환경변수로 바꿔 쓰고 있었다면 `CODEXNEXT_SETTINGS_DIR`을 `ADE_SETTINGS_DIR`로 고칩니다.
+
 ## 제거
 
 ```powershell
@@ -120,7 +121,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Uninstall.ps1
 
 ## 한계
 
-- 예약 작업 이름 `Codex Next Widget`은 PC 전체에서 하나만 등록할 수 있습니다. 같은 PC의 다른 Windows 계정이나 다른 폴더에 중복 설치하면 `Enable-Startup.ps1`이 중단됩니다. 한 PC에는 한 계정, 한 폴더에만 설치하세요.
+- 예약 작업 이름 `ADE Next Widget`은 PC 전체에서 하나만 등록할 수 있습니다. 같은 PC의 다른 Windows 계정이나 다른 폴더에 중복 설치하면 `Enable-Startup.ps1`이 중단됩니다. 한 PC에는 한 계정, 한 폴더에만 설치하세요.
 - 위젯은 Windows 탐색기(Explorer) 바탕화면 창에 붙어 동작합니다. 바탕화면 구조가 바뀌면 일반 창으로 뜰 수 있으며, Explorer를 재시작한 뒤 위젯이 사라졌다면 `Start-Widget.ps1`으로 다시 실행하면 됩니다.
 - 화면 배율은 100·125·150·200% 렌더 검사로 확인했고, 듀얼 모니터와 원격 데스크톱 전환은 실제 장비에서 검증하지 않았습니다.
 - 할 일 영역이 비어 있을 때 위젯 높이를 내용에 맞게 더 줄이는 부분은 추후 개선 예정입니다.

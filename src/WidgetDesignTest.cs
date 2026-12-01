@@ -1,12 +1,12 @@
 using System.Text.Json;
 
-namespace CodexNext;
+namespace AdeNext;
 
 static class WidgetDesignTest
 {
     internal static void Run(string root)
     {
-        var directory=Path.Combine(Path.GetTempPath(),"codexnext-widget-design-"+Guid.NewGuid().ToString("N"));
+        var directory=Path.Combine(Path.GetTempPath(),"adenext-widget-design-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);var checks=new List<string>();
         var passed=false;
         try {

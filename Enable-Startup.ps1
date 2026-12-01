@@ -11,21 +11,13 @@ $task = Register-ScheduledTask -TaskName $widgetTaskName -TaskPath $widgetTaskPa
     -Description $widgetTaskDescription -Force
 $verified = Get-OwnedWidgetTask
 if (!$verified -or !$verified.Settings.Enabled -or $verified.Settings.ExecutionTimeLimit -ne 'PT0S') {
-    throw '자동 시작 등록 확인에 실패했습니다. 기존 위젯과 바로가기를 유지합니다.'
+    throw '자동 시작 등록 확인에 실패했습니다.'
 }
-$shortcutPath = Join-Path ([Environment]::GetFolderPath('Startup')) 'Codex Next.lnk'
-$migrated = $false
-if (Test-Path -LiteralPath $shortcutPath) {
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut($shortcutPath)
-    if ($shortcut.TargetPath -eq $widgetExePath -and !$shortcut.Arguments) {
-        Remove-Item -LiteralPath $shortcutPath
-        $migrated = $true
-    }
-}
+# 새 작업이 확인된 뒤에 예전 이름의 것을 걷어낸다. 등록이 실패하면 예전 것이 그대로 남는다.
+Remove-LegacyWidget
 [ordered]@{ taskName=$widgetTaskName; taskPath=$widgetTaskPath; userSid=$widgetUserSid;
     executable=$widgetExePath; registeredAt=(Get-Date).ToString('o');
     launchMode='Windows Task Scheduler / InteractiveToken / Limited';
-    logonAutoStart=$true; executionTimeLimit='PT0S'; migratedOwnedShortcut=$migrated } |
+    logonAutoStart=$true; executionTimeLimit='PT0S' } |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'data\widget-startup.json') -Encoding UTF8
 '로그인 자동 시작을 독립 예약 작업으로 설정했습니다.'

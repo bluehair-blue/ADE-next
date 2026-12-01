@@ -102,7 +102,7 @@ test('the route line names the subscription, or the reason and the connection th
 function harness(results,{enabled=true}={}){
  const seen=collect(),calls=[],records=[];let cancelled=false,step=0;
  const tryFirst=async input=>{calls.push(input);const next=results[Math.min(step++,results.length-1)];return typeof next==='function'?next(input):next;};
- const agy=createAgyFirst({enabled,exe:()=>'agy.exe',runtimeDir:'runtime',provider:'google-vertex',model:'gemini-4-neon',thinking:'medium',cwd:'C:\\p',connectionLabel:'Gemini 연결',emit:seen.emit,isCancelled:()=>cancelled,record:input=>records.push(input),tryFirst});
+ const agy=createAgyFirst({enabled,exe:()=>'agy.exe',runtimeDir:'runtime',provider:'google-vertex',model:'gemini-4-neon',thinking:'medium',cwd:'C:\\p',connectionLabel:'Gemini 연결',emit:seen.emit,isCancelled:()=>cancelled,record:input=>records.push(input),tryFirst,refreshUsage:()=>{}});
  return {agy,seen,calls,records,cancel(){cancelled=true;}};
 }
 
@@ -172,7 +172,7 @@ test('a cancelled run ends as cancelled and is not handed on, and the request is
  // 가짜 tryAgyFirst는 run을 부르지 않았으므로 요청 기록도 없다. run을 부르면 그때 한 번 남는다.
  assert.equal(h.records.length,0);
  const started=[],seen=collect();
- const agy=createAgyFirst({enabled:true,exe:()=>'agy.exe',runtimeDir:'runtime',provider:'google-vertex',model:'gemini-4-neon',thinking:'medium',cwd:'C:\\p',connectionLabel:'Gemini 연결',emit:seen.emit,record:input=>started.push(input),tryFirst:async input=>input.run({exe:input.exe,model:'gemini-4-neon-medium',prompt:input.prompt,cwd:input.cwd}),runTurn:async()=>answered('답')});
+ const agy=createAgyFirst({enabled:true,exe:()=>'agy.exe',runtimeDir:'runtime',provider:'google-vertex',model:'gemini-4-neon',thinking:'medium',cwd:'C:\\p',connectionLabel:'Gemini 연결',emit:seen.emit,record:input=>started.push(input),tryFirst:async input=>input.run({exe:input.exe,model:'gemini-4-neon-medium',prompt:input.prompt,cwd:input.cwd}),runTurn:async()=>answered('답'),refreshUsage:()=>{}});
  assert.equal((await agy.run({runId:'r1',taskId:'t1',message:'작업'})).completion.type,'run_finished');
  assert.deepEqual(started.map(input=>[input.model,input.prompt]),[['gemini-4-neon-medium',AGY_PREFACE+'\n\n작업']]);
 });

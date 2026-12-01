@@ -4,7 +4,7 @@ using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
-namespace CodexNext;
+namespace AdeNext;
 
 sealed partial class AgentMonitor
 {

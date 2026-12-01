@@ -7,7 +7,7 @@ using System.Text;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
-namespace CodexNext;
+namespace AdeNext;
 
 sealed record MonitorTarget(string Address, string Service, string ServerRoot, string EntryPath = "/")
 {

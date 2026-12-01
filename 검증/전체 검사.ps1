@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $candidateDir = Join-Path $root $Candidate
-$exe = Join-Path $candidateDir 'CodexNext.exe'
+$exe = Join-Path $candidateDir 'AdeNext.exe'
 $results = [System.Collections.Generic.List[object]]::new()
 
 function Invoke-Check {
@@ -63,7 +63,7 @@ function Invoke-WinExeCheck {
 Push-Location $root
 try {
     $published = Invoke-Check '후보 게시' {
-        Invoke-Native 'dotnet' @('publish', 'src\CodexNext.csproj', '-c', 'Release', '-o', $candidateDir)
+        Invoke-Native 'dotnet' @('publish', 'src\AdeNext.csproj', '-c', 'Release', '-o', $candidateDir)
     }
 
     foreach ($flag in @('--self-test', '--test-ade-integration', '--test-ade-launcher', '--test-monitor-target', '--test-design')) {

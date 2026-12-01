@@ -7,7 +7,7 @@ import {settingsDir} from './settings.mjs';
 
 export const defaultEnvFile=path.resolve(import.meta.dirname,'..','.env');
 
-// node --test로 도는 검사와 그 자식 프로세스는 사용자의 실제 키를 읽지 않는다. ADE_ENV_FILE이나 CODEXNEXT_SETTINGS_DIR로 지정한 것은 읽는다.
+// node --test로 도는 검사와 그 자식 프로세스는 사용자의 실제 키를 읽지 않는다. ADE_ENV_FILE이나 ADE_SETTINGS_DIR로 지정한 것은 읽는다.
 export function envFiles(env=process.env){
  if(env.ADE_ENV_FILE)return [env.ADE_ENV_FILE];
  const dir=settingsDir(env);
