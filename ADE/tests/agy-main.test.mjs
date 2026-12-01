@@ -6,7 +6,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { evaluateAcpPermission, createAgyAcpClient } from '../src/agy-acp-client.mjs';
-import { installAgyMain, createAdeToolBridge } from '../src/agy-main.mjs';
+import { installAgyMain, createAdeToolBridge, buildPriorContextPreface } from '../src/agy-main.mjs';
 import { recordAgyUsage } from '../src/agy-cli.mjs';
 
 function tempDir(t) {
@@ -220,6 +220,99 @@ test('installAgyMain routes via AGY ACP while weekly >= 20%, and automatically h
   assert.match(statuses.at(-1), /^AGY 한도 소진 · 기존 연결 사용/);
 
   await agyMain.dispose();
+});
+
+test('installAgyMain closes the assistant message at each tool call so the final answer is drawn below the tool output', async t => {
+  const runtimeDir = tempDir(t);
+  const { session, events } = createMockSession();
+  let reportContext = false;
+  const clientFactory = ({ onUpdate }) => ({
+    get running() { return true; },
+    async prompt() {
+      onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '파일을 읽겠습니다.' } });
+      onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: 'view_file', args: { Path: 'a.md' }, status: 'in_progress' });
+      onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', name: 'view_file', status: 'completed', rawOutput: '내용' });
+      onUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '정리한다' } });
+      onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '최종 ' } });
+      onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '답' } });
+      if (reportContext) for (const used of [0, 12038, 12471]) onUpdate({ sessionUpdate: 'usage_update', used, size: 1048576 });
+      return { stopReason: 'end_turn', usage: { inputTokens: 50, outputTokens: 10, totalTokens: 60 } };
+    },
+    close() {},
+  });
+  const agyMain = installAgyMain({
+    session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe', getTools: () => [], clientFactory,
+    bridgeFactory: async () => ({ mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, close: async () => {} }),
+    refreshUsage: () => null,
+  });
+
+  await session.agent.runPromptMessages([{ role: 'user', content: '지시', timestamp: 1 }]);
+
+  const order = events.filter(e => ['message_start', 'message_end', 'tool_execution_start', 'tool_execution_end'].includes(e.type) && e.message?.role !== 'user')
+    .map(e => e.type === 'message_start' || e.type === 'message_end' ? e.type : e.type + ':' + e.toolName);
+  assert.deepEqual(order, ['message_start', 'message_end', 'tool_execution_start:read', 'tool_execution_end:read', 'message_start', 'message_end']);
+  const assistants = session.agent.state.messages.filter(m => m.role === 'assistant');
+  assert.deepEqual(assistants.map(m => m.content.filter(part => part.type === 'text').map(part => part.text).join('')), ['파일을 읽겠습니다.', '최종 답']);
+  assert.deepEqual(assistants.map(m => m.usage.totalTokens), [0, 60]);
+  assert.deepEqual(events.find(e => e.type === 'agent_end').messages, assistants);
+  assert.equal(events.find(e => e.type === 'turn_end').message, assistants[1]);
+
+  // AGY가 실제 컨텍스트 크기를 알려 주면 그 값을 totalTokens에 두고, 턴 합계인 입력·출력은 그대로 둔다.
+  reportContext = true;
+  await session.agent.runPromptMessages([{ role: 'user', content: '둘째 지시', timestamp: 2 }]);
+  const { input, output, totalTokens } = session.agent.state.messages.at(-1).usage;
+  assert.deepEqual([input, output, totalTokens], [50, 10, 12471]);
+
+  await agyMain.dispose();
+});
+
+test('installAgyMain ends a turn that stops inside a tool call without leaving a message open', async t => {
+  const runtimeDir = tempDir(t);
+  const { session, events } = createMockSession();
+  let failure;
+  const clientFactory = ({ onUpdate }) => ({
+    get running() { return true; },
+    async prompt() {
+      onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '시작' } });
+      onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: 'run_command', args: { CommandLine: 'dir' }, status: 'in_progress' });
+      if (failure) throw failure;
+      onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', name: 'run_command', status: 'completed', rawOutput: 'ok' });
+      return { stopReason: 'end_turn', usage: { inputTokens: 5, outputTokens: 1, totalTokens: 6 } };
+    },
+    close() {},
+  });
+  const agyMain = installAgyMain({
+    session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe', getTools: () => [], clientFactory,
+    bridgeFactory: async () => ({ mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, close: async () => {} }),
+    refreshUsage: () => null,
+  });
+  const starts = () => events.filter(e => e.type === 'message_start' && e.message.role === 'assistant').length;
+  const ends = () => events.filter(e => e.type === 'message_end' && e.message.role === 'assistant').length;
+
+  // 도구 호출 뒤에 글이 없이 끝나면 새 메시지를 만들지 않고 사용량을 마지막 메시지에 둔다.
+  await session.agent.runPromptMessages([{ role: 'user', content: '첫 지시', timestamp: 1 }]);
+  assert.deepEqual([starts(), ends()], [1, 1]);
+  assert.equal(session.agent.state.messages.at(-1).usage.totalTokens, 6);
+
+  // 도구 호출 도중 오류로 끊기면 오류를 실은 메시지를 하나 열고 닫는다.
+  failure = new Error('연결이 끊겼습니다');
+  await session.agent.runPromptMessages([{ role: 'user', content: '둘째 지시', timestamp: 2 }]);
+  assert.deepEqual([starts(), ends()], [3, 3]);
+  const last = session.agent.state.messages.at(-1);
+  assert.deepEqual([last.stopReason, last.errorMessage], ['error', '연결이 끊겼습니다']);
+
+  await agyMain.dispose();
+});
+
+test('buildPriorContextPreface keeps the last of consecutive assistant messages as that turn\'s answer', () => {
+  const text = buildPriorContextPreface([
+    { role: 'user', content: '질문' },
+    { role: 'assistant', content: [{ type: 'text', text: '파일을 읽겠습니다.' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '최종 답' }] },
+    { role: 'user', content: '다음 질문' },
+  ]);
+  assert.match(text, /\[User\]\n질문\n\n\[Assistant\]\n최종 답\n\n\[User\]\n다음 질문$/);
+  assert.doesNotMatch(text, /파일을 읽겠습니다/);
 });
 
 test('createAdeToolBridge exposes non-native ADE tools over localhost HTTP and executes tool calls', async () => {

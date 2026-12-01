@@ -27,7 +27,8 @@ export function sentJournals(directory,{except}={}){
 // 지우기 바로 전에 크기를 다시 본다. 그사이 줄이 붙었으면 둔다.
 export function removeSentJournals(directory,options){const removed=[];for(const item of sentJournals(directory,options)){if((fs.statSync(item.journal,{throwIfNoEntry:false})?.size??0)!==item.bytes)continue;fs.rmSync(item.journal,{force:true});fs.rmSync(item.checkpoint,{force:true});removed.push(item);}return removed;}
 
-export async function connectPiMonitor({server,projectId,surfaceId,provider,model,thinkingLevel='medium',runtimeDir,fetchImpl=longOperationFetch,onCommand=()=>{},onStatus=()=>{}}){
+// thinkingLevel을 받지 않으면 보내지 않는다. 값을 채워 보내면 서버가 설정의 defaults.main.thinkingLevel 대신 그 값을 쓴다.
+export async function connectPiMonitor({server,projectId,surfaceId,provider,model,thinkingLevel,runtimeDir,fetchImpl=longOperationFetch,onCommand=()=>{},onStatus=()=>{}}){
  // 이 연결을 스스로 닫은(close) 뒤에 끊긴 요청과 스트림은 오류가 아니다. closed는 연결을 맺은 뒤에 선언되므로 따로 둔다.
  let closing=false;const selfClosed=error=>closing&&[error?.name,error?.cause?.name].includes('AbortError');
  let debug=createDebugLogger({runtimeDir:runtimeDir||defaultRuntimeDir,component:'pi-monitor',context:{projectId}});

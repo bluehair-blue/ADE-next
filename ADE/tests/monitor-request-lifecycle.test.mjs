@@ -24,3 +24,10 @@ test('closing monitor releases pending local wait without cancelling or repeatin
  const waiting=monitor.request('delegate_tasks',{tasks:[]}),rejected=assert.rejects(waiting,{name:'AbortError'});await received;await monitor.close();await rejected;
  assert.equal(calls.filter(c=>c.url.endsWith('/request')).length,1);assert.equal(calls.filter(c=>c.url.endsWith('/cancel')).length,0);
 });
+
+test('connectPiMonitor sends a thinking level only when one was chosen, so the server can apply defaults.main',async t=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'ade-connect-thinking-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const bodies=[],fetchImpl=async(url,init)=>{bodies.push(JSON.parse(init.body));throw Error('stop after connect');};
+ for(const thinkingLevel of [undefined,'low'])await assert.rejects(connectPiMonitor({server:'http://127.0.0.1:1',projectId:'p',runtimeDir:root,thinkingLevel,fetchImpl}),/stop after connect/);
+ assert.deepEqual(bodies.map(body=>'thinkingLevel' in body?body.thinkingLevel:'(없음)'),['(없음)','low']);
+});

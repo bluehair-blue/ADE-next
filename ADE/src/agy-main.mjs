@@ -55,7 +55,10 @@ function extractAcpToolOutput(update) {
   return '';
 }
 
-function toPiUsage(acpUsage) {
+// AGY가 턴 끝에 주는 사용량은 그 턴의 모든 모델 호출을 더한 값이다(도구를 쓸 때마다 컨텍스트를 다시 읽는다).
+// Pi는 마지막 메시지의 totalTokens를 지금의 컨텍스트 크기로 보고 상태줄과 자동 압축에 쓰므로,
+// AGY가 usage_update로 알려 준 실제 컨텍스트 크기(contextTokens)를 거기에 둔다. 입력·출력·캐시는 합계 그대로 둔다.
+function toPiUsage(acpUsage, contextTokens) {
   if (!acpUsage || typeof acpUsage !== 'object') {
     return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { ...ZERO_COST } };
   }
@@ -68,7 +71,7 @@ function toPiUsage(acpUsage) {
     output,
     cacheRead,
     cacheWrite,
-    totalTokens: acpUsage.totalTokens ?? (input + output),
+    totalTokens: contextTokens || (acpUsage.totalTokens ?? (input + output)),
     cost: { ...ZERO_COST },
   };
 }
@@ -112,7 +115,9 @@ export function toAcpPromptBlocks(messages, { preface = '' } = {}) {
  * AGY ACP 세션이 처음 열릴 때 이미 앞선 대화가 있으면(예: /resume 또는 인계 후 복귀) 최근 턴 요약을 만든다.
  */
 export function buildPriorContextPreface(existingMessages, maxTurns = 6, maxChars = 12_000) {
-  const relevant = (existingMessages ?? []).filter(m => m.role === 'user' || m.role === 'assistant');
+  // AGY 턴은 도구 호출마다 메시지가 나뉜다. 이어진 어시스턴트 메시지 가운데 마지막 것이 그 턴의 답이다.
+  const relevant = (existingMessages ?? []).filter(m => m.role === 'user' || m.role === 'assistant')
+    .filter((m, index, all) => m.role === 'user' || all[index + 1]?.role !== 'assistant');
   if (!relevant.length) return '';
   const tail = relevant.slice(-maxTurns * 2);
   const lines = [];
@@ -315,7 +320,7 @@ export function installAgyMain({
     await agent.runWithLifecycle(async signal => {
       active = true;
       const model = agent.state.model;
-      const assistantMessage = {
+      const newAssistantMessage = () => ({
         role: 'assistant',
         content: [],
         api: model.api,
@@ -324,8 +329,11 @@ export function installAgyMain({
         usage: toPiUsage(null),
         stopReason: 'stop',
         timestamp: Date.now(),
-      };
+      });
+      let assistantMessage = newAssistantMessage();
       let assistantStarted = false;
+      const finishedMessages = [];
+      let contextTokens = 0;
       const startedTools = new Map();
       const guardBlocks = [];
       currentGuardBlockHandler = info => guardBlocks.push(info);
@@ -337,6 +345,31 @@ export function installAgyMain({
         assistantStarted = true;
         emittedAssistantOrTool = true;
         await agent.processEvents({ type: 'message_start', message: assistantMessage });
+      };
+
+      // AGY는 한 턴 안에서 글과 도구 호출을 번갈아 낸다. Pi 화면은 메시지를 시작한 자리에 계속 그리므로,
+      // 턴 전체를 한 메시지로 두면 마지막 답이 도구 출력들 위에 그려져 화면 끝에는 도구 출력만 남는다.
+      const closeAssistant = async () => {
+        if (!assistantStarted) return;
+        await agent.processEvents({ type: 'message_end', message: assistantMessage });
+        finishedMessages.push(assistantMessage);
+        assistantMessage = newAssistantMessage();
+        assistantStarted = false;
+      };
+
+      // 턴을 닫는다. 열린 메시지가 없는데 알릴 것이 있으면(중단, 오류, 글이 하나도 없던 턴) 메시지를 하나 연다.
+      const endTurn = async ({ stopReason, errorMessage, usage, placeholder = '' }) => {
+        if (!assistantStarted && (stopReason !== 'stop' || !finishedMessages.length)) {
+          assistantMessage.content.push({ type: 'text', text: placeholder });
+          await ensureAssistantStarted();
+        }
+        const last = assistantStarted ? assistantMessage : finishedMessages.at(-1);
+        if (usage) last.usage = usage;
+        last.stopReason = stopReason;
+        if (errorMessage) last.errorMessage = errorMessage;
+        await closeAssistant();
+        await agent.processEvents({ type: 'turn_end', message: last, toolResults: [] });
+        await agent.processEvents({ type: 'agent_end', messages: finishedMessages });
       };
 
       const appendBlockDelta = async (blockType, field, eventType, delta) => {
@@ -358,6 +391,10 @@ export function installAgyMain({
       currentUpdateHandler = update => {
         if (!update || typeof update !== 'object') return;
         const kind = update.sessionUpdate;
+        if (kind === 'usage_update') {
+          if (Number.isFinite(update.used) && update.used > 0) contextTokens = update.used;
+          return;
+        }
         if (kind === 'agent_message_chunk' && update.content?.type === 'text') {
           enqueue(() => appendBlockDelta('text', 'text', 'text_delta', update.content.text));
           return;
@@ -373,6 +410,7 @@ export function installAgyMain({
           const status = update.status;
           enqueue(async () => {
             if (!startedTools.has(toolCallId)) {
+              await closeAssistant();
               emittedAssistantOrTool = true;
               startedTools.set(toolCallId, { toolName, startedAt: Date.now(), ended: false });
               await agent.processEvents({ type: 'tool_execution_start', toolCallId, toolName, args });
@@ -439,19 +477,14 @@ export function installAgyMain({
           }
         }
 
-        assistantMessage.usage = toPiUsage(promptResult?.usage);
-        assistantMessage.stopReason = promptResult?.stopReason === 'cancelled' || signal.aborted ? 'aborted' : 'stop';
-        if (!assistantStarted) {
-          const fallbackText = guardBlocks.map(b => b.verdict?.message).filter(Boolean).join('\n');
-          if (!assistantMessage.content.length) assistantMessage.content.push({ type: 'text', text: fallbackText });
-          await agent.processEvents({ type: 'message_start', message: assistantMessage });
-        }
-        await agent.processEvents({ type: 'message_end', message: assistantMessage });
-        await agent.processEvents({ type: 'turn_end', message: assistantMessage, toolResults: [] });
-        await agent.processEvents({ type: 'agent_end', messages: [assistantMessage] });
+        await endTurn({
+          stopReason: promptResult?.stopReason === 'cancelled' || signal.aborted ? 'aborted' : 'stop',
+          usage: toPiUsage(promptResult?.usage, contextTokens),
+          placeholder: guardBlocks.map(b => b.verdict?.message).filter(Boolean).join('\n'),
+        });
 
         try { forgetAgyExhausted(runtimeDir, check.agyId); } catch {}
-        trace('agy_main.result', { status: 'ok', model: check.agyId, usage: promptResult?.usage });
+        trace('agy_main.result', { status: 'ok', model: check.agyId, usage: promptResult?.usage, contextTokens });
         // 주간 잔여량을 백그라운드로 갱신해 20% 미만이 되면 다음 턴부터 자동으로 기존 연결로 인계한다.
         try {
           Promise.resolve(refreshUsage?.({ exe: check.executable, runtimeDir, reserveRatio })).then(() => {
@@ -462,14 +495,7 @@ export function installAgyMain({
       } catch (error) {
         await queue;
         if (signal.aborted || error?.name === 'AbortError') {
-          assistantMessage.stopReason = 'aborted';
-          if (!assistantStarted) {
-            assistantMessage.content.push({ type: 'text', text: '' });
-            await agent.processEvents({ type: 'message_start', message: assistantMessage });
-          }
-          await agent.processEvents({ type: 'message_end', message: assistantMessage });
-          await agent.processEvents({ type: 'turn_end', message: assistantMessage, toolResults: [] });
-          await agent.processEvents({ type: 'agent_end', messages: [assistantMessage] });
+          await endTurn({ stopReason: 'aborted' });
           return;
         }
         const status = classifyAcpError(error);
@@ -485,11 +511,7 @@ export function installAgyMain({
           return;
         }
         // 이미 일부 출력이 나간 뒤 끊긴 경우에만 오류로 마무리한다.
-        assistantMessage.stopReason = 'error';
-        assistantMessage.errorMessage = error.message;
-        await agent.processEvents({ type: 'message_end', message: assistantMessage });
-        await agent.processEvents({ type: 'turn_end', message: assistantMessage, toolResults: [] });
-        await agent.processEvents({ type: 'agent_end', messages: [assistantMessage] });
+        await endTurn({ stopReason: 'error', errorMessage: error.message });
       } finally {
         currentUpdateHandler = null;
         currentGuardBlockHandler = null;
