@@ -78,6 +78,19 @@ test('opinions and delegated tasks become child sessions with purpose, parent in
  assert.equal(sessions.list({active:true}).length,1,'only the instruction is still running');assert.equal(sessions.list({projectId:'other'}).length,0);
 });
 
+test('the route a delegated run was answered by is kept on its session and belongs to that run only',t=>{
+ const {store,sessions,task,main}=setup(t);main('run_started');main('user_message',{text:'지시'});
+ task('a1',{status:'running',runId:'wr1'});
+ const route=(runId,label)=>store.event('route',{workerId:'w-a1',projectId:'p',runId,via:'agy',label});
+ route('wr1','AGY 구독 · gemini-4-neon-medium');assert.equal(sessions.get('task:a1').route,'AGY 구독 · gemini-4-neon-medium');
+ route('another-run','AGY 한도 소진');route('wr1','  ');assert.equal(sessions.get('task:a1').route,'AGY 구독 · gemini-4-neon-medium','a route for another run or an empty one changes nothing');
+ task('a1',{status:'completed',runId:'wr1',output:'끝',finishedAt:'2026-11-11T00:01:00.000Z'});assert.equal(sessions.get('task:a1').route,'AGY 구독 · gemini-4-neon-medium');
+ // 추가 지시로 새 실행이 시작되면 앞 실행의 길은 지워지고, 새 실행이 알려 온 길이 들어간다.
+ task('a1',{status:'starting',runId:'wr2'});assert.equal(sessions.get('task:a1').route,null);
+ route('wr2','AGY 한도 소진 · 기존 연결 사용 → Gemini 연결');assert.equal(sessions.get('task:a1').route,'AGY 한도 소진 · 기존 연결 사용 → Gemini 연결');
+ assert.equal(sessions.get('run:main:r1').route,undefined);
+});
+
 test('an agenda that reaches the server after the opinions still becomes their purpose',t=>{
  const {sessions,task,main}=setup(t);main('run_started');main('user_message',{text:'설계를 검토해 줘'});
  task('o1',{kind:'opinion',title:'의견 1-1 · 안 A와 안 B',triad:{id:'t1',round:1,seat:1}});task('o2',{kind:'opinion',title:'의견 1-2 · 안 A와 안 B',status:'completed',output:'A',triad:{id:'t1',round:1,seat:2}});task('d1',{title:'로그 정리'});
@@ -172,6 +185,20 @@ test('thread detail carries the seq of the last event it contains, so a screen a
  const pending=library.threadDetail(id,options);s.app.workers.applyExecutionEvent(main,state,{type:'output',runId:'r-seq',delta:'뒤'});const late=s.app.store.seq,detail=await pending;
  assert.equal(detail.participants[0].output,'앞 ');assert.equal(detail.seq,late-1);
  const viaHttp=await (await fetch(s.app.url+'/api/threads/'+encodeURIComponent(id))).json();assert.equal(viaHttp.seq,s.app.store.seq);assert.equal(viaHttp.participants[0].output,'앞 뒤');
+});
+
+test('thread detail shows, for each delegated participant, the route its run was answered by',async t=>{
+ const s=await server(t);t.after(async()=>{await s.app.close().catch(()=>{});fs.rmSync(s.root,{recursive:true,force:true});});
+ const main=await s.app.team.main(s.projectId,'gpt');s.app.workers.update(main,{status:'running',runId:'director-1'});
+ s.app.store.event('run_started',{workerId:main.id,projectId:s.projectId,runId:'director-1'});s.app.store.event('user_message',{workerId:main.id,projectId:s.projectId,runId:'director-1',text:'둘에게 맡겨 줘.'});
+ const pending=s.app.team.request(main.id,'delegate_tasks',{tasks:[{provider:'gemini',instruction:'조사',title:'조사'},{provider:'gemini',instruction:'정리',title:'정리'}]});
+ for(let i=0;i<50&&s.runs.length<2;i++)await new Promise(resolve=>setImmediate(resolve));assert.equal(s.runs.length,2);
+ const [served,handed]=s.runs;
+ s.app.workers.applyExecutionEvent(s.app.workers.get(served.id),{},{type:'route',runId:served.runId,via:'agy',label:'AGY 구독 · gemini-default-medium'});
+ s.app.workers.applyExecutionEvent(s.app.workers.get(handed.id),{},{type:'route',runId:handed.runId,via:'connection',label:'AGY 한도 소진 · 기존 연결 사용 → GEMINI 연결',reason:'RESOURCE_EXHAUSTED'});
+ s.finish(served,'조사 결과');s.finish(handed,'정리 결과');await pending;
+ const detail=await (await fetch(s.app.url+'/api/threads/'+encodeURIComponent('run:'+main.id+':director-1'))).json();
+ assert.deepEqual(detail.participants.map(participant=>[participant.role,participant.title,participant.route??null]),[['director','둘에게 맡겨 줘.',null],['task','조사','AGY 구독 · gemini-default-medium'],['task','정리','AGY 한도 소진 · 기존 연결 사용 → GEMINI 연결']]);
 });
 
 test('the server streams every session change in order and keeps sessions across a restart',async t=>{

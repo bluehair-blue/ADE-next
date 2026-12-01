@@ -24,7 +24,9 @@ import {installPaceCommand} from './request-pacing.mjs';
 import {installNewSessionRouting} from './pi-new-input.mjs';
 import {createStatusLine} from './pi-status-line.mjs';
 import {installSplitCommand} from './pi-split.mjs';
-import {skillsDir} from './config.mjs';
+import {skillsDir,routing as routingConfig,agyExe} from './config.mjs';
+import {agyExecutable} from './agy-cli.mjs';
+import {installAgyMain} from './agy-main.mjs';
 import {createTriad,createTriadSettings,bindTriadSession,installTriadCommand,triadFile,triadStatusLabel,MAX_ROUNDS,TRIAD_MODES} from './pi-triad.mjs';
 import {findConnection,transportOf,CLAUDE_CLI_TRANSPORT,configuredConnections} from './connections.mjs';
 
@@ -43,7 +45,7 @@ export function createInboxTracker(){
  };
 }
 
-export async function createPiHost({monitor,runtimeDir,skillsDir:skillsDirOption=skillsDir,modelRuntimeFactory=createRuntime,initialMessage,intakeId,onInitialAccepted=async()=>{},freshSession=false,onNewInstruction,isRouting,onRoutingArmed,awaitingInstruction=false,deferReady=false,selection={},validateResume,triad:triadRequested=process.env.ADE_TRIAD}){
+export async function createPiHost({monitor,runtimeDir,skillsDir:skillsDirOption=skillsDir,modelRuntimeFactory=createRuntime,initialMessage,intakeId,onInitialAccepted=async()=>{},freshSession=false,onNewInstruction,isRouting,onRoutingArmed,awaitingInstruction=false,deferReady=false,selection={},validateResume,triad:triadRequested=process.env.ADE_TRIAD,agyMainOptions}){
  const worker={...monitor.worker,...selection,id:monitor.workerId,role:'main'},project=monitor.project;
  // 협의는 /triad로 켜고 끈다. triad 인자나 ADE_TRIAD(on, off, once)는 이 Pi 창의 첫 세션이 시작할 상태만 정한다. 서버가 협의 이벤트를 받을 때만 동작한다.
  // 요청 기록을 조각으로 나눠 쓰는 형식은 그것을 읽을 줄 아는 서버에 붙었을 때만 쓴다. 예전 서버에는 전처럼 통째로 쓴다.
@@ -55,10 +57,11 @@ export async function createPiHost({monitor,runtimeDir,skillsDir:skillsDirOption
  const status=createStatusLine();
  const dir=path.join(runtimeDir,'pi',worker.id);fs.mkdirSync(dir,{recursive:true});const model=await modelRuntimeFactory({runtimeDir:dir,pacingRoot:runtimeDir,onEvent:e=>{debug.write(e.type==='provider_transport'?'provider.transport':e.type==='provider_pacing'?'provider.pacing':e.type==='provider_route'?'provider.route':e.type==='provider_connection'?'provider.connection':'provider.status',e);if(e.type==='provider_connection'){status.progress('connection',e.switched?connectionLabel(e):undefined);if(e.via!=='google-vertex')status.progress('vertex',undefined);}if(e.type==='provider_route'){status.progress('route',routeLabel(e));if(e.via!=='google-vertex')status.progress('vertex',undefined);}if(e.type==='provider_transport'&&e.provider==='google-vertex'&&e.phase==='request')status.progress('vertex',e.switched?vertexRouteLabel(e):undefined);if(e.type==='provider_pacing'){const standalone=!runActive;if(standalone)standaloneRetryId??=crypto.randomUUID();void emit('progress',{phase:'pacing',standalone,pacing:{...e,...(standalone?{operationId:standaloneRetryId}:{})}});status.progress('pacing',e.status==='waiting'?`호출 간격 조절 · ${Math.ceil(e.delayMs/1000)}초 대기 · Esc로 중단`:undefined);}}});
  auditCompactionRequests(model.modelRuntime,{isCompacting:()=>!!host?.session?.isCompacting,onRequest:record=>{const written=writeRequestRecord(path.join(runtimeDir,'workers',worker.id,'requests'),record.id,redact(record),{parts:requestParts});debug.write('provider.compaction_request',debugRequestRecord(record,written),{context:{runId}});}});
- let receiptScheduled=false,armFirstSession=awaitingInstruction;let host,runId,standaloneRetryId,runActive=false,peers=monitor.peers??[],currentTools,teamTools,inboxTracker,closed=false,ui,routing,pendingReady;
+ let receiptScheduled=false,armFirstSession=awaitingInstruction;let host,runId,standaloneRetryId,runActive=false,peers=monitor.peers??[],currentTools,teamTools,inboxTracker,closed=false,ui,routing,pendingReady,agyMain;
  const emit=(type,data={})=>{debug.write('event.'+type,data,{context:{runId:data.runId??runId,requestId:data.requestId??data.id,toolCallId:data.toolCallId,taskId:data.taskId,sessionId:host?.session?.sessionManager?.getSessionId?.()}});return monitor.event({type,...data,runId:data.runId??runId,workerId:worker.id,projectId:project.id});};
  const factory=async({cwd,agentDir,sessionManager,sessionStartEvent})=>{
   if(path.resolve(cwd)!==path.resolve(project.path))throw Error('이 Pi 메인은 연결된 프로젝트에서 세션을 복원해야 합니다. 다른 프로젝트는 별도로 연결하세요.');
+  await agyMain?.dispose();agyMain=undefined;
   await currentTools?.dispose();teamTools?.dispose();inboxTracker?.clear();
   currentTools=createTools({projectRoot:cwd,runtimeDir,workerId:worker.id,getDebugContext:()=>({runId,projectId:project.id,workerId:worker.id,sessionId:sessionManager.getSessionId()}),onEvent:e=>void emit(e.type,e),sendMessage:data=>monitor.request('peer_message',data)});
   teamTools=createTeamTools({role:'main',send:message=>{if(message.type==='team_request_cancel'){pendingTeams.get(message.id)?.abort();return;}if(triadCapable&&message.name==='delegate_tasks'&&typeof message.args?.purpose==='string'&&message.args.purpose.trim())void emit('purpose',{purpose:message.args.purpose.trim()});const controller=new AbortController();pendingTeams.set(message.id,controller);void monitor.request(message.name,message.args,{id:message.id,signal:controller.signal,onUpdate:result=>teamTools.handleMessage({type:'team_progress',id:message.id,result})}).then(result=>teamTools.handleMessage({type:'team_response',id:message.id,result}),error=>teamTools.handleMessage({type:'team_response',id:message.id,error:error.message,status:error.status})).finally(()=>pendingTeams.delete(message.id));}});
@@ -78,7 +81,7 @@ export async function createPiHost({monitor,runtimeDir,skillsDir:skillsDirOption
    cacheWarming:'streaming',
    // Gemini는 창이 다 차기 전에 압축한다(캐시가 빗나갈 때 새로 청구되는 입력을 줄인다).
    compaction:geminiCompactionSettings(model.modelRuntime),
-   httpIdleTimeoutMs:0,retry:retrySettingsFor(worker.provider),telemetry:{enabled:false},
+   httpIdleTimeoutMs:0,retry:retrySettingsFor(worker.provider),
    defaultTools:['read','write','edit','grep','find','ls'],
   });
   const services=await createAgentSessionServices({cwd,agentDir,settingsManager,modelRuntime:model.modelRuntime,resourceLoaderOptions:{noContextFiles:true,noExtensions:true,noSkills:true,additionalSkillPaths:sharedSkillPaths(skillsDirOption),noPromptTemplates:true,noThemes:true,systemPrompt:prompt(),appendSystemPromptOverride:()=>[],agentsFilesOverride:()=>({agentsFiles:[]}),extensionFactories:[pi=>{
@@ -109,6 +112,21 @@ export async function createPiHost({monitor,runtimeDir,skillsDir:skillsDirOption
    pi.on('session_shutdown',async e=>{if(e.reason==='quit')await close();});
   }]}});
   const result=await createAgentSessionFromServices({services,sessionManager,sessionStartEvent,model:model.getModel(worker.provider,worker.model),thinkingLevel:worker.thinkingLevel||'medium',tools:['read','write','edit','grep','find','ls',...currentTools.map(t=>t.name)],customTools:currentTools});session=result.session;
+  agyMain=installAgyMain({
+   session,runtimeDir,cwd,
+   enabled:agyMainOptions?.enabled??routingConfig.agyFirst,
+   exe:agyMainOptions?.exe??(()=>agyExecutable({configured:agyExe})),
+   reserveRatio:agyMainOptions?.reserveRatio??routingConfig.quotaReserveRatio,
+   getTools:()=>currentTools,
+   // AGY는 ~/.gemini/GEMINI.md를 스스로 읽으므로 개인 지침은 빼고 프로젝트·조율·ADE MCP 안내만 덧붙인다.
+   getSystemPromptAppend:()=>buildPrompt({libraryRoot:monitor.libraryRoot,project,worker,peers,snapshot,folderPolicyFile:'',imageGuide:false,triad:{enabled:false}})+'\n\nADE coordination and project tools (delegate_tasks, consult_models, conclude_consultation, team_status, set_task_attention, send_message, preview, image_info, image_region, recall_session) are exposed via the connected "ade" MCP server.',
+   getTurnPreface:()=>triadCapable&&conductor.active?`Consultation mode is ON for this instruction (max ${MAX_ROUNDS} rounds). Define the agenda and call the ADE MCP tool consult_models before giving your final answer, then record your decision with conclude_consultation.`:'',
+   onStatus:text=>{status.progress('route',text);if(text?.startsWith('AGY 구독'))status.progress('vertex',undefined);},
+   onGuardBlock:({verdict})=>{if(verdict?.message)ui?.notify(verdict.message,'warning');},
+   onFilesChanged:()=>void emit('files_changed',{}),
+   trace:(name,data,level)=>debug.write(name,data,{level,context:{runId}}),
+   ...(agyMainOptions??{}),
+  });
   session.subscribe(e=>{if(e.type==='compaction_start'&&!runActive){standaloneRetryId=crypto.randomUUID();retryReporter.reset();}retryReporter.handle(e);if(e.type==='compaction_end'){if(standaloneRetryId)void emit('progress',{phase:'pacing',standalone:true,pacing:{status:e.aborted?'cancelled':'finished',operationId:standaloneRetryId,nextAttemptAt:null}});standaloneRetryId=undefined;status.progress('pacing',undefined);}if(!receiptScheduled&&initialMessage&&e.type==='message_end'&&e.message?.role==='user'&&(typeof e.message.content==='string'?e.message.content:(e.message.content||[]).filter(part=>part.type==='text').map(part=>part.text).join(''))===initialMessage){receiptScheduled=true;setImmediate(()=>{const saved=sessionManager.getBranch().some(entry=>entry.type==='message'&&entry.message?.role==='user'&&(typeof entry.message.content==='string'?entry.message.content:(entry.message.content||[]).filter(part=>part.type==='text').map(part=>part.text).join(''))===initialMessage);if(!saved){debug.write('intake.delivery_unconfirmed',{intakeId},{level:'error'});return;}void onInitialAccepted({sessionFile:sessionManager.getSessionFile(),sessionId:sessionManager.getSessionId()}).catch(error=>{debug.write('intake.receipt_error',{intakeId,error},{level:'error'});status.link('intake','첫 지시는 대화에 저장됨 · 전달 확인 응답 대기 (자동 재전송 없음)');});});}if(e.type==='compaction_start'||e.type==='compaction_end')void emit('progress',{phase:e.type,reason:e.reason,tokensBefore:e.result?.tokensBefore,aborted:e.aborted,error:e.errorMessage,sessionFile:sessionManager.getSessionFile(),originalsPreserved:true});if(e.type==='message_update'&&e.assistantMessageEvent?.type==='text_delta')void emit('output',{delta:e.assistantMessageEvent.delta});if(e.type==='tool_execution_start')void emit('tool_start',{toolCallId:e.toolCallId,name:e.toolName,args:e.args});if(e.type==='tool_execution_update')void emit('tool_update',{toolCallId:e.toolCallId,name:e.toolName,result:e.partialResult});if(e.type==='tool_execution_end')void emit('tool_end',{toolCallId:e.toolCallId,name:e.toolName,result:e.result,isError:e.isError});if(e.type==='message_end'&&e.message?.role==='assistant')void emit('usage',{usage:e.message.usage,stopReason:e.message.stopReason});});
   return {...result,services,diagnostics:services.diagnostics};
  };
@@ -127,7 +145,7 @@ export async function createPiHost({monitor,runtimeDir,skillsDir:skillsDirOption
  const pendingTeams=new Map();const sessions=path.join(dir,'sessions');const previous=freshSession?undefined:monitor.sessionFile||worker.sessionFile;const manager=previous&&fs.existsSync(previous)?SessionManager.open(previous,sessions,project.path):SessionManager.create(project.path,sessions);
  host=await createAgentSessionRuntime(factory,{cwd:project.path,agentDir:dir,sessionManager:manager});
  async function activate(){setMonitorStatus(monitor.connectionStatus);deferReady=false;if(pendingReady){await emit('session_ready',pendingReady);monitor.sessionFile=pendingReady.sessionFile;pendingReady=undefined;}}
- async function close({disconnect=true}={}){if(closed)return;closed=true;inboxTracker?.clear();debug.write('host.close',{runId,runActive});for(const c of pendingTeams.values())c.abort();teamTools?.dispose();await currentTools?.dispose();if(disconnect)await monitor.close();model.close?.();await debug.close();}
+ async function close({disconnect=true}={}){if(closed)return;closed=true;inboxTracker?.clear();debug.write('host.close',{runId,runActive});await agyMain?.dispose();agyMain=undefined;for(const c of pendingTeams.values())c.abort();teamTools?.dispose();await currentTools?.dispose();if(disconnect)await monitor.close();model.close?.();await debug.close();}
  async function command(message){debug.write('command.receive',message,{context:{runId:message.runId??runId}});if(message.type==='context'){peers=message.peers;return;}if(message.type==='cancel'){if(message.runId&&message.runId!==runId)return;if(message.retryId&&message.retryId!==standaloneRetryId)return;await host.session.abort();return;}if(message.type==='message'){if(runActive){await host.session.steer(message.message);await emit('message_received',{messageId:message.messageId,text:message.message});}else await emit('message_queued',{messageId:message.messageId,text:message.message,delivery:'next_turn'});return;}if(message.type==='run'){if(runActive||runId)throw Error('Pi main already running');runId=message.runId;try{await host.session.prompt(message.message);}catch(error){debug.write('command.error',{error},{level:'error',context:{runId}});const failedRun=runId;runActive=false;runId=undefined;await emit('run_failed',{runId:failedRun,error:error.message});throw error;}} }
  const closeReason=()=>activePiWork(host.session,{running:runActive,pendingCommand:!!runId,team:pendingTeams.size,triad:triad?.collecting,routing:isRouting?.()});
  return {runtime:host,command,close,activate,closeReason,get routing(){return routing;},get triadSettings(){return {...triadSettings.snapshot(),source:triadSettings.source};},notify:(text,level='info')=>ui?.notify(text,level),setMonitorStatus,run:({runtime=host,getCloseReason=closeReason,onMode,terminal=new AdePiTerminal({projectName:project.name})}={})=>{const mode=new GuardedMode(runtime,{verbose:false,terminal});mode.getCloseReason=getCloseReason;onMode?.(mode);return mode.run();}};

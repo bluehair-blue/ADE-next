@@ -1,0 +1,560 @@
+// Pi 메인(디렉터) 턴을 수정 없는 AGY ACP 하네스(구독 할당량 우선)로 실행하고,
+// 주간 잔여량이 20% 미만이거나 오류가 나면 기존 Pi 런타임(Copilot → Vertex)으로 자연스럽게 인계한다.
+import crypto from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import { listenOnSafePort } from './safe-port.mjs';
+import {
+  DEFAULT_RESERVE_RATIO,
+  agyBlockedUntil,
+  agyFallbackLabel,
+  agyModelId,
+  agyWeeklyReserveBlock,
+  forgetAgyExhausted,
+  readAgyWeeklyQuota,
+  refreshAgyUsageInBackground,
+  rememberAgyExhausted,
+} from './agy-cli.mjs';
+import { classifyAcpError, createAgyAcpClient } from './agy-acp-client.mjs';
+
+const AGY_MAIN_PROVIDERS = ['google-vertex', 'google', 'github-copilot'];
+const EXCLUDED_NATIVE_TOOLS = new Set(['terminal', 'read', 'write', 'edit', 'grep', 'find', 'ls']);
+const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+
+function normalizeAcpToolName(name) {
+  if (!name) return 'tool';
+  if (name.startsWith('mcp_ade_')) return name.slice('mcp_ade_'.length);
+  if (/^(?:write_file|write_to_file|create_file)$/.test(name)) return 'write';
+  if (/^(?:edit_file|replace_file_content|multi_replace_file_content|sed_file)$/.test(name)) return 'edit';
+  if (/^(?:read_file|view_file)$/.test(name)) return 'read';
+  if (name === 'grep_search') return 'grep';
+  if (name === 'find_by_name') return 'find';
+  if (name === 'list_dir') return 'ls';
+  return name;
+}
+
+function normalizeAcpToolArgs(raw) {
+  const args = raw && typeof raw === 'object' ? raw : {};
+  return {
+    ...args,
+    ...(typeof args.Path === 'string' && !args.path ? { path: args.Path } : {}),
+    ...(typeof args.CommandLine === 'string' && !args.command ? { command: args.CommandLine } : {}),
+  };
+}
+
+function extractAcpToolOutput(update) {
+  if (typeof update.rawOutput === 'string') return update.rawOutput;
+  if (update.rawOutput && typeof update.rawOutput === 'object') {
+    if (typeof update.rawOutput.output === 'string') return update.rawOutput.output;
+    try { return JSON.stringify(update.rawOutput); } catch {}
+  }
+  if (Array.isArray(update.content)) {
+    const texts = update.content.map(item => item?.content?.text ?? item?.text ?? '').filter(Boolean);
+    if (texts.length) return texts.join('\n');
+  }
+  return '';
+}
+
+function toPiUsage(acpUsage) {
+  if (!acpUsage || typeof acpUsage !== 'object') {
+    return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { ...ZERO_COST } };
+  }
+  const input = acpUsage.inputTokens ?? 0;
+  const output = acpUsage.outputTokens ?? 0;
+  const cacheRead = acpUsage.cachedReadTokens ?? 0;
+  const cacheWrite = acpUsage.cachedWriteTokens ?? 0;
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    totalTokens: acpUsage.totalTokens ?? (input + output),
+    cost: { ...ZERO_COST },
+  };
+}
+
+function messageTextOf(message) {
+  if (!message) return '';
+  if (typeof message.content === 'string') return message.content;
+  if (Array.isArray(message.content)) {
+    return message.content
+      .filter(part => part?.type === 'text' && typeof part.text === 'string')
+      .map(part => part.text)
+      .join('\n');
+  }
+  return '';
+}
+
+/**
+ * Pi 메시지 배열(사용자 메시지 + 이미지 + custom 메시지)을 ACP session/prompt의 ContentBlock[]으로 바꾼다.
+ */
+export function toAcpPromptBlocks(messages, { preface = '' } = {}) {
+  const blocks = [];
+  if (preface) blocks.push({ type: 'text', text: preface });
+  for (const msg of messages) {
+    if (typeof msg.content === 'string') {
+      if (msg.content.trim()) blocks.push({ type: 'text', text: msg.content });
+      continue;
+    }
+    if (!Array.isArray(msg.content)) continue;
+    for (const part of msg.content) {
+      if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+        blocks.push({ type: 'text', text: part.text });
+      } else if (part?.type === 'image' && typeof part.data === 'string' && part.mimeType) {
+        blocks.push({ type: 'image', data: part.data, mimeType: part.mimeType });
+      }
+    }
+  }
+  return blocks;
+}
+
+/**
+ * AGY ACP 세션이 처음 열릴 때 이미 앞선 대화가 있으면(예: /resume 또는 인계 후 복귀) 최근 턴 요약을 만든다.
+ */
+export function buildPriorContextPreface(existingMessages, maxTurns = 6, maxChars = 12_000) {
+  const relevant = (existingMessages ?? []).filter(m => m.role === 'user' || m.role === 'assistant');
+  if (!relevant.length) return '';
+  const tail = relevant.slice(-maxTurns * 2);
+  const lines = [];
+  let total = 0;
+  for (const m of tail) {
+    const text = messageTextOf(m).trim();
+    if (!text) continue;
+    const chunk = `[${m.role === 'user' ? 'User' : 'Assistant'}]\n${text.slice(0, 3000)}`;
+    if (total + chunk.length > maxChars) break;
+    lines.push(chunk);
+    total += chunk.length;
+  }
+  if (!lines.length) return '';
+  return `Earlier conversation context from this Pi session (before AGY attached):\n\n${lines.join('\n\n')}`;
+}
+
+/**
+ * Pi 메인 안의 ADE 전용 도구(delegate_tasks, consult_models, conclude_consultation, team_status, preview 등)를
+ * AGY ACP가 호출할 수 있는 로컬 HTTP-백엔드 stdio MCP 서버로 노출한다.
+ */
+export async function createAdeToolBridge({ getTools, onToolUpdate = () => {} }) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const callsInFlight = new Map();
+  const bridgeController = new AbortController();
+
+  const exposedTools = () => (getTools?.() ?? []).filter(tool => tool?.name && !EXCLUDED_NATIVE_TOOLS.has(tool.name));
+
+  const server = http.createServer(async (req, res) => {
+    if (req.method !== 'POST' || req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    let callKey;
+    try {
+      let bytes = 0;
+      const chunks = [];
+      for await (const chunk of req) {
+        bytes += chunk.length;
+        if (bytes > 8 * 1024 * 1024) throw Error('Tool request too large');
+        chunks.push(chunk);
+      }
+      const r = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      let result;
+      if (r.method === 'notifications/cancelled') {
+        callsInFlight.get(r.params?.requestId)?.abort();
+        res.end('{}');
+        return;
+      }
+      if (r.method === 'tools/list') {
+        result = {
+          tools: exposedTools().map(t => ({
+            name: t.name,
+            description: t.description || '',
+            inputSchema: t.parameters || { type: 'object', properties: {} },
+          })),
+        };
+      } else if (r.method === 'tools/call') {
+        callKey = r.id ?? crypto.randomUUID();
+        if (callsInFlight.has(callKey)) throw Error('Tool request id is already active');
+        const callController = new AbortController();
+        callsInFlight.set(callKey, callController);
+        const signal = AbortSignal.any([bridgeController.signal, callController.signal]);
+        const tool = exposedTools().find(t => t.name === r.params?.name);
+        if (!tool) throw Error(`Unknown ADE tool: ${r.params?.name}`);
+        const toolCallId = crypto.randomUUID();
+        try {
+          const output = await tool.execute(toolCallId, r.params?.arguments ?? {}, signal, partial => {
+            try { onToolUpdate({ toolCallId, toolName: tool.name, partialResult: partial }); } catch {}
+          });
+          result = { content: output?.content ?? [{ type: 'text', text: '' }], isError: !!output?.details?.isError };
+        } catch (error) {
+          result = { content: [{ type: 'text', text: error.message }], isError: true };
+        }
+      } else {
+        throw Error(`Unknown bridge method: ${r.method}`);
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(result));
+    } catch (error) {
+      res.writeHead(500);
+      res.end(JSON.stringify({ error: error.message }));
+    } finally {
+      if (callKey !== undefined) callsInFlight.delete(callKey);
+    }
+  });
+
+  await listenOnSafePort(server, 0, '127.0.0.1');
+  const port = server.address().port;
+  const mcpServerSpec = {
+    name: 'ade',
+    command: process.execPath,
+    args: [path.join(import.meta.dirname, 'ade-mcp.mjs')],
+    env: [
+      { name: 'ADE_MCP_TOOL_URL', value: `http://127.0.0.1:${port}` },
+      { name: 'ADE_MCP_TOOL_TOKEN', value: token },
+    ],
+  };
+
+  return {
+    mcpServerSpec,
+    async close() {
+      bridgeController.abort();
+      for (const c of callsInFlight.values()) c.abort();
+      callsInFlight.clear();
+      server.closeAllConnections?.();
+      await new Promise(resolve => server.close(resolve));
+    },
+  };
+}
+
+export function agyMainStatusText({ runtimeDir, model, thinkingLevel, reserveRatio = DEFAULT_RESERVE_RATIO, now = Date.now() }) {
+  const id = agyModelId(model, thinkingLevel);
+  const weekly = readAgyWeeklyQuota(runtimeDir, { now, reserveRatio });
+  const pct = weekly.known ? ` · 주간 ${Math.round(weekly.remaining * 100)}%` : '';
+  return `AGY 구독 · ${id ?? model}${pct}`;
+}
+
+/**
+ * Pi 메인의 AgentSession.agent에 AGY ACP 우선 라우팅을 설치한다.
+ * - 주간 잔여 >= reserveRatio(기본 20%)이고 AGY 대상 Gemini 모델이면 `agy acp`로 턴을 실행한다.
+ * - 주간 잔여 < 20%이거나 AGY 한도 소진·오류 시 기존 Pi 런타임(Copilot → Vertex)으로 즉시 인계한다.
+ */
+export function installAgyMain({
+  session,
+  runtimeDir,
+  cwd,
+  enabled,
+  exe,
+  reserveRatio = DEFAULT_RESERVE_RATIO,
+  getTools,
+  getSystemPromptAppend = () => '',
+  getTurnPreface = () => '',
+  onStatus = () => {},
+  onGuardBlock = () => {},
+  onFilesChanged = () => {},
+  trace = () => {},
+  clientFactory = createAgyAcpClient,
+  bridgeFactory = createAdeToolBridge,
+  refreshUsage = refreshAgyUsageInBackground,
+  now = Date.now,
+}) {
+  const agent = session.agent;
+  const originalRunPromptMessages = agent.runPromptMessages.bind(agent);
+  const originalRunContinuation = agent.runContinuation.bind(agent);
+  let client = null;
+  let bridge = null;
+  let disposed = false;
+  let active = false;
+  let agySessionHasContext = false;
+
+  const isEligible = () => {
+    if (!enabled || disposed) return { ok: false, reason: 'disabled' };
+    const model = agent.state.model;
+    const thinkingLevel = agent.state.thinkingLevel || 'high';
+    const agyId = agyModelId(model?.id, thinkingLevel);
+    if (!model || !agyId || !AGY_MAIN_PROVIDERS.includes(model.provider)) return { ok: false, reason: 'skipped' };
+    const executable = exe();
+    if (!executable) return { ok: false, reason: 'missing', agyId };
+    const reserve = agyWeeklyReserveBlock(runtimeDir, { now: now(), reserveRatio });
+    if (reserve) return { ok: false, reason: 'reserve_low', agyId, result: { ...reserve, model: agyId } };
+    const blockedUntil = agyBlockedUntil(runtimeDir, agyId, now(), reserveRatio);
+    if (blockedUntil) return { ok: false, reason: 'exhausted', agyId, result: { status: 'exhausted', model: agyId, recheckAt: blockedUntil } };
+    return { ok: true, executable, modelId: model.id, thinkingLevel, agyId };
+  };
+
+  async function ensureClient(executable) {
+    if (client?.running) return client;
+    if (!bridge) {
+      bridge = await bridgeFactory({ getTools });
+    }
+    const systemPromptAppend = getSystemPromptAppend() || '';
+    client = clientFactory({
+      exe: executable,
+      cwd,
+      mcpServers: [bridge.mcpServerSpec],
+      systemPromptAppend,
+      onGuardBlock: info => {
+        trace('agy_main.guard_block', info, 'warn');
+        try { currentGuardBlockHandler?.(info); } catch {}
+        onGuardBlock(info);
+      },
+      onStderr: text => {
+        if (text.trim()) trace('agy_main.stderr', { text: text.slice(0, 500) }, 'debug');
+      },
+      onUpdate: (update) => currentUpdateHandler?.(update),
+    });
+    agySessionHasContext = false;
+    return client;
+  }
+
+  let currentUpdateHandler = null;
+  let currentGuardBlockHandler = null;
+
+  async function runTurnWithAgy(messages, check) {
+    const priorMessages = agent.state.messages.slice();
+    let fallbackResult = null;
+    let emittedAssistantOrTool = false;
+
+    await agent.runWithLifecycle(async signal => {
+      active = true;
+      const model = agent.state.model;
+      const assistantMessage = {
+        role: 'assistant',
+        content: [],
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: toPiUsage(null),
+        stopReason: 'stop',
+        timestamp: Date.now(),
+      };
+      let assistantStarted = false;
+      const startedTools = new Map();
+      const guardBlocks = [];
+      currentGuardBlockHandler = info => guardBlocks.push(info);
+      let queue = Promise.resolve();
+      const enqueue = fn => { queue = queue.then(fn, fn); return queue; };
+
+      const ensureAssistantStarted = async () => {
+        if (assistantStarted) return;
+        assistantStarted = true;
+        emittedAssistantOrTool = true;
+        await agent.processEvents({ type: 'message_start', message: assistantMessage });
+      };
+
+      const appendBlockDelta = async (blockType, field, eventType, delta) => {
+        if (!delta) return;
+        await ensureAssistantStarted();
+        let idx = assistantMessage.content.length - 1;
+        if (idx < 0 || assistantMessage.content[idx].type !== blockType) {
+          assistantMessage.content.push({ type: blockType, [field]: '' });
+          idx = assistantMessage.content.length - 1;
+        }
+        assistantMessage.content[idx][field] += delta;
+        await agent.processEvents({
+          type: 'message_update',
+          message: assistantMessage,
+          assistantMessageEvent: { type: eventType, contentIndex: idx, delta, partial: assistantMessage },
+        });
+      };
+
+      currentUpdateHandler = update => {
+        if (!update || typeof update !== 'object') return;
+        const kind = update.sessionUpdate;
+        if (kind === 'agent_message_chunk' && update.content?.type === 'text') {
+          enqueue(() => appendBlockDelta('text', 'text', 'text_delta', update.content.text));
+          return;
+        }
+        if (kind === 'agent_thought_chunk' && update.content?.type === 'text') {
+          enqueue(() => appendBlockDelta('thinking', 'thinking', 'thinking_delta', update.content.text));
+          return;
+        }
+        if (kind === 'tool_call' || kind === 'tool_call_update') {
+          const toolCallId = update.toolCallId || `acp-${crypto.randomUUID()}`;
+          const toolName = normalizeAcpToolName(update.name);
+          const args = normalizeAcpToolArgs(update.args ?? update.rawInput);
+          const status = update.status;
+          enqueue(async () => {
+            if (!startedTools.has(toolCallId)) {
+              emittedAssistantOrTool = true;
+              startedTools.set(toolCallId, { toolName, startedAt: Date.now(), ended: false });
+              await agent.processEvents({ type: 'tool_execution_start', toolCallId, toolName, args });
+            }
+            const tracked = startedTools.get(toolCallId);
+            if (!tracked.ended && (status === 'completed' || status === 'failed' || status === 'error' || status === 'cancelled')) {
+              tracked.ended = true;
+              const isError = status !== 'completed';
+              const text = extractAcpToolOutput(update);
+              await agent.processEvents({
+                type: 'tool_execution_end',
+                toolCallId,
+                toolName: tracked.toolName,
+                result: { content: [{ type: 'text', text }] },
+                isError,
+                durationMs: Date.now() - tracked.startedAt,
+              });
+              if (!isError && ['write', 'edit'].includes(tracked.toolName)) onFilesChanged();
+            }
+          });
+        }
+      };
+
+      await agent.processEvents({ type: 'agent_start' });
+      await agent.processEvents({ type: 'turn_start' });
+      for (const msg of messages) {
+        await agent.processEvents({ type: 'message_start', message: msg });
+        await agent.processEvents({ type: 'message_end', message: msg });
+      }
+
+      try {
+        const acp = await ensureClient(check.executable);
+        const turnParts = [];
+        if (!agySessionHasContext) {
+          const prior = buildPriorContextPreface(priorMessages);
+          if (prior) turnParts.push(prior);
+        }
+        const extra = getTurnPreface();
+        if (extra) turnParts.push(extra);
+        const promptBlocks = toAcpPromptBlocks(messages, { preface: turnParts.join('\n\n') });
+
+        onStatus(agyMainStatusText({ runtimeDir, model: check.modelId, thinkingLevel: check.thinkingLevel, reserveRatio, now: now() }));
+        const promptResult = await acp.prompt({
+          promptBlocks,
+          model: check.modelId,
+          thinkingLevel: check.thinkingLevel,
+          signal,
+        });
+        await queue;
+        agySessionHasContext = true;
+
+        // 끝나지 않은 도구 호출이 남아 있으면 닫는다.
+        for (const [toolCallId, tracked] of startedTools.entries()) {
+          if (!tracked.ended) {
+            tracked.ended = true;
+            await agent.processEvents({
+              type: 'tool_execution_end',
+              toolCallId,
+              toolName: tracked.toolName,
+              result: { content: [{ type: 'text', text: '' }] },
+              isError: false,
+              durationMs: Date.now() - tracked.startedAt,
+            });
+          }
+        }
+
+        assistantMessage.usage = toPiUsage(promptResult?.usage);
+        assistantMessage.stopReason = promptResult?.stopReason === 'cancelled' || signal.aborted ? 'aborted' : 'stop';
+        if (!assistantStarted) {
+          const fallbackText = guardBlocks.map(b => b.verdict?.message).filter(Boolean).join('\n');
+          if (!assistantMessage.content.length) assistantMessage.content.push({ type: 'text', text: fallbackText });
+          await agent.processEvents({ type: 'message_start', message: assistantMessage });
+        }
+        await agent.processEvents({ type: 'message_end', message: assistantMessage });
+        await agent.processEvents({ type: 'turn_end', message: assistantMessage, toolResults: [] });
+        await agent.processEvents({ type: 'agent_end', messages: [assistantMessage] });
+
+        try { forgetAgyExhausted(runtimeDir, check.agyId); } catch {}
+        trace('agy_main.result', { status: 'ok', model: check.agyId, usage: promptResult?.usage });
+        // 주간 잔여량을 백그라운드로 갱신해 20% 미만이 되면 다음 턴부터 자동으로 기존 연결로 인계한다.
+        try {
+          Promise.resolve(refreshUsage?.({ exe: check.executable, runtimeDir, reserveRatio })).then(() => {
+            const reserve = agyWeeklyReserveBlock(runtimeDir, { now: now(), reserveRatio });
+            onStatus(reserve ? agyFallbackLabel(reserve) : agyMainStatusText({ runtimeDir, model: check.modelId, thinkingLevel: check.thinkingLevel, reserveRatio, now: now() }));
+          }).catch(() => {});
+        } catch {}
+      } catch (error) {
+        await queue;
+        if (signal.aborted || error?.name === 'AbortError') {
+          assistantMessage.stopReason = 'aborted';
+          if (!assistantStarted) {
+            assistantMessage.content.push({ type: 'text', text: '' });
+            await agent.processEvents({ type: 'message_start', message: assistantMessage });
+          }
+          await agent.processEvents({ type: 'message_end', message: assistantMessage });
+          await agent.processEvents({ type: 'turn_end', message: assistantMessage, toolResults: [] });
+          await agent.processEvents({ type: 'agent_end', messages: [assistantMessage] });
+          return;
+        }
+        const status = classifyAcpError(error);
+        let recheckAt;
+        if (status === 'exhausted') {
+          try { recheckAt = rememberAgyExhausted(runtimeDir, check.agyId, { now: now(), message: error.message }); } catch {}
+        }
+        trace('agy_main.error', { status, message: error.message, emittedAssistantOrTool, recheckAt }, 'warn');
+        // 아직 화면에 답이나 도구 호출이 나가지 않았으면 같은 지시를 기존 Pi 런타임(Copilot → Vertex)으로 즉시 인계한다.
+        if (!emittedAssistantOrTool) {
+          fallbackResult = { status, model: check.agyId, message: error.message, ...(recheckAt ? { recheckAt } : {}) };
+          await agent.processEvents({ type: 'agent_end', messages: [] });
+          return;
+        }
+        // 이미 일부 출력이 나간 뒤 끊긴 경우에만 오류로 마무리한다.
+        assistantMessage.stopReason = 'error';
+        assistantMessage.errorMessage = error.message;
+        await agent.processEvents({ type: 'message_end', message: assistantMessage });
+        await agent.processEvents({ type: 'turn_end', message: assistantMessage, toolResults: [] });
+        await agent.processEvents({ type: 'agent_end', messages: [assistantMessage] });
+      } finally {
+        currentUpdateHandler = null;
+        currentGuardBlockHandler = null;
+        active = false;
+      }
+    });
+
+    if (fallbackResult) {
+      onStatus(agyFallbackLabel(fallbackResult));
+      // 사용자 메시지는 이미 agent.state.messages에 들어갔으므로 runContinuation으로 바로 기존 Pi 런타임(Copilot → Vertex)을 이어간다.
+      await originalRunContinuation();
+    }
+  }
+
+  agent.runPromptMessages = async (messages, options = {}) => {
+    const check = isEligible();
+    if (!check.ok) {
+      if (check.result) onStatus(agyFallbackLabel(check.result));
+      else if (check.reason === 'missing') onStatus('AGY 실행 파일 없음 · 기존 연결 사용');
+      else onStatus(undefined);
+      // Pi 네이티브 경로로 실행되면 다음 AGY 재진입 시 문맥을 다시 동기화한다.
+      agySessionHasContext = false;
+      return originalRunPromptMessages(messages, options);
+    }
+    return runTurnWithAgy(messages, check);
+  };
+
+  agent.runContinuation = async () => {
+    const last = agent.state.messages.at(-1);
+    const check = isEligible();
+    // /triad의 beforeSettle 알림(custom 메시지) 등 AGY 세션에서 이어가야 하는 연속 턴은 같은 AGY ACP 세션으로 보낸다.
+    if (!check.ok || !agySessionHasContext || !last || !['user', 'custom'].includes(last.role)) {
+      agySessionHasContext = false;
+      return originalRunContinuation();
+    }
+    return runTurnWithAgy([last], check);
+  };
+
+  // 시작 시 주간 할당량이 오래됐으면 백그라운드로 한 번 확인해 상태줄과 20% 가드를 최신화한다.
+  if (enabled && exe()) {
+    try {
+      Promise.resolve(refreshUsage?.({ exe: exe(), runtimeDir, reserveRatio })).then(() => {
+        if (disposed) return;
+        const model = agent.state.model;
+        const thinkingLevel = agent.state.thinkingLevel || 'high';
+        if (!model || !agyModelId(model.id, thinkingLevel) || !AGY_MAIN_PROVIDERS.includes(model.provider)) return;
+        const reserve = agyWeeklyReserveBlock(runtimeDir, { now: now(), reserveRatio });
+        onStatus(reserve ? agyFallbackLabel(reserve) : agyMainStatusText({ runtimeDir, model: model.id, thinkingLevel, reserveRatio, now: now() }));
+      }).catch(() => {});
+    } catch {}
+  }
+
+  return {
+    get active() { return active; },
+    async dispose() {
+      disposed = true;
+      agent.runPromptMessages = originalRunPromptMessages;
+      agent.runContinuation = originalRunContinuation;
+      client?.close();
+      client = null;
+      if (bridge) {
+        const b = bridge;
+        bridge = null;
+        await b.close().catch(() => {});
+      }
+    },
+  };
+}

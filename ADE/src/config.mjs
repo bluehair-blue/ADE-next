@@ -12,11 +12,12 @@ export const skillsDir=settings.skillsDir;
 export const projectsConfig={workspaceRoot:settings.projects.workspaceRoot,roots:settings.projects.roots,paths:settings.projects.paths,newProjectDir:settings.projects.newProjectDir};
 export const projectNotes=settings.projects.notes;
 export const indexSkip=settings.projects.indexSkip;
-// 연결 목록과 기본 연결, 내 계정에 맞춘 경로(Copilot 먼저 보내기), Claude Code 실행 파일.
+// 연결 목록과 기본 연결, 내 계정에 맞춘 경로(Copilot 먼저, AGY 먼저), Claude Code와 AGY 실행 파일.
 export const connections=settings.connections;
 export const connectionDefaults=settings.defaults;
 export const routing=settings.routing;
 export const claudeExe=settings.claudeExe;
+export const agyExe=settings.agyExe;
 export const modelsFile=settings.modelsFile;
 // 연결에 딸린 설정 파일(egress-hub.json, vertex-routes.json, vertex-endpoint.json): settings/에 있으면 그것, 없으면 런타임의 것.
 export const settingsDir=settings.settingsDir;

@@ -12,6 +12,7 @@ import {
   pacingText,
   retryText,
   operationHistory,
+  responseStatusText,
   toolGroups,
   toolPreview,
 } from './monitor-data.js';
@@ -491,7 +492,7 @@ export function createThreadReader({
         const head = document.createElement('div');
         head.className = 'opinion-col-head';
         const label = document.createElement('span');
-        label.textContent = [`의견 ${idx + 1}`, providerLabel(op.provider), op.model, STATUS_NAMES[op.status] || ''].filter(Boolean).join(' · ');
+        label.textContent = [`의견 ${idx + 1}`, providerLabel(op.provider), op.model, STATUS_NAMES[op.status] || '', op.route].filter(Boolean).join(' · ');
         const copyBtn = document.createElement('button');
         copyBtn.type = 'button';
         copyBtn.className = 'copy-btn';
@@ -562,9 +563,7 @@ export function createThreadReader({
     toolbar.className = 'prose-toolbar';
     const statusInfo = document.createElement('span');
     statusInfo.className = 'stream-status-text';
-    statusInfo.textContent = live.has(p.status)
-      ? '실시간 응답 스트리밍 중 · 맨 아래 자동 따라감'
-      : [STATUS_NAMES[p.status] || '완료', p.tokens ? `토큰 ${Number(p.tokens).toLocaleString('ko-KR')}` : ''].filter(Boolean).join(' · ');
+    statusInfo.textContent = responseStatusText(p, STATUS_NAMES[p.status]);
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.className = 'copy-btn';
@@ -895,9 +894,7 @@ export function createThreadReader({
       } else if (p) {
         const statusInfo = bodyEl.querySelector('.stream-status-text');
         if (statusInfo) {
-          setText(statusInfo, live.has(p.status)
-            ? '실시간 응답 스트리밍 중 · 맨 아래 자동 따라감'
-            : [STATUS_NAMES[p.status] || '완료', p.tokens ? `토큰 ${Number(p.tokens).toLocaleString('ko-KR')}` : ''].filter(Boolean).join(' · '));
+          setText(statusInfo, responseStatusText(p, STATUS_NAMES[p.status]));
         }
         let banner = bodyEl.querySelector('.failure-banner');
         if (p.status === 'failed' || p.error) {
@@ -1077,6 +1074,7 @@ export function createThreadReader({
           waitUntil: session.waitUntil ?? null,
           endedAt: session.endedAt ?? p.endedAt,
           tokens: session.tokens ?? p.tokens,
+          route: 'route' in session ? session.route : p.route,
         });
         if (!live.has(session.status) && !p.output && session.lastResponse) {
           p.output = session.lastResponse;

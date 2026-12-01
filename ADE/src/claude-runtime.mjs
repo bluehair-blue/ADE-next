@@ -29,7 +29,7 @@ export function readClaudeSnapshot(projectPath,sessionId,{configDir=process.env.
  return {source:'official_cli_session_prompt_snapshot',snapshots,attachments};
 }
 
-export async function runClaude({worker,project,promptText,message,runtimeDir,runId,onEvent=()=>{},tools=[],sessionId,sessionFile,signal,spawnProcess=spawn,requestParts=false}){
+export async function runClaude({worker,project,promptText,message,runtimeDir,runId,onEvent=()=>{},onRateLimit=()=>{},tools=[],sessionId,sessionFile,signal,spawnProcess=spawn,requestParts=false}){
  const debug=createDebugLogger({runtimeDir,component:'claude-runtime',context:{workerId:worker.id,projectId:project.id,runId,sessionId}});debug.write('native.initialize',{model:worker.model,resume:!!(sessionId||sessionFile)});
  const emit=async(type,data={})=>onEvent({type,...redact(data)});
  const token=crypto.randomBytes(32).toString('hex');
@@ -66,6 +66,7 @@ export async function runClaude({worker,project,promptText,message,runtimeDir,ru
   const abort=()=>{debug.write('native.cancel',{pid:child.pid});const cancelled=()=>finish(Object.assign(Error('Claude request cancelled'),{name:'AbortError'}));if(process.platform==='win32'&&child.pid){const killer=spawn('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});killer.on('error',()=>{child.kill();cancelled();});killer.on('exit',cancelled);}else{child.once('exit',cancelled);child.kill();}};signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted){abort();return;}
   child.stdout.on('data',chunk=>{buffer+=chunk;const lines=buffer.split(/\r?\n/);buffer=lines.pop();for(const line of lines){if(!line.trim())continue;let e;try{e=JSON.parse(line);}catch{debug.write('native.stdout.unparsed',{line});continue;}debug.write('native.stdout',e,{context:{sessionId:e.session_id??id,requestId}});
    if(e.session_id&&(e.type==='result'||e.type==='system'&&e.subtype==='init'))void emit('native_session',{nativeSessionId:e.session_id});
+   if(e.type==='rate_limit_event'&&e.rate_limit_info){try{onRateLimit(e.rate_limit_info);}catch{}}
    if(e.type==='stream_event'&&e.event?.delta?.type==='text_delta'){text+=e.event.delta.text;void emit('output',{delta:e.event.delta.text});}
    if(e.type==='stream_event'&&e.event?.delta?.stop_reason)providerStopReason=e.event.delta.stop_reason;if(e.type==='assistant'&&e.message?.stop_reason)providerStopReason=e.message.stop_reason;
    if(e.type==='assistant')for(const b of e.message?.content??[]){if(b.type==='tool_use'&&!b.name.startsWith('mcp__')){calls.set(b.id,b.name);void emit('tool_start',{toolCallId:b.id,name:b.name,args:b.input});}if(b.type==='text'&&!text)text=b.text;}

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import {requireSelection} from './connections.mjs';
+import {defaultSelection,requireSelection} from './connections.mjs';
 const hash=value=>crypto.createHash('sha256').update(String(value)).digest('hex');
 const atomic=(file,value)=>{const temp=file+'.tmp';fs.writeFileSync(temp,JSON.stringify(value));fs.renameSync(temp,file);};
 const receipt=(c,kind,id)=>path.join(c.directory,kind,hash(id)+'.json');
@@ -15,9 +15,9 @@ const problem = (message, status = 409) => Object.assign(Error(message), { statu
 export class ExternalBridge {
   constructor({ workers, store, library, team, isAlive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } } }) { Object.assign(this, { workers, store, library, team, isAlive }); this.connections = new Map(); this.connecting = Promise.resolve(); this.liveness = setInterval(() => { void this.checkConnections().catch(error => this.store.event('bridge_error', { error: error.message })); }, 5000); this.liveness.unref(); }
   connect(args = {}) { const next = this.connecting.then(() => this.attach(args)); this.connecting = next.then(() => {}, () => {}); return next; }
-  async attach({ projectId, provider, sessionId, model, thinkingLevel='medium', pid, surfaceId } = {}) {
+  async attach({ projectId, provider, sessionId, model, thinkingLevel, pid, surfaceId } = {}) {
     if (surfaceId !== undefined && (typeof surfaceId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(surfaceId))) throw problem('Invalid surface id', 400);
-    if (!['off','minimal','low','medium','high','xhigh','max'].includes(thinkingLevel)) throw problem('Invalid thinking level', 400);
+    if (thinkingLevel !== undefined && !['off','minimal','low','medium','high','xhigh','max'].includes(thinkingLevel)) throw problem('Invalid thinking level', 400);
     if (pid != null && (!Number.isInteger(pid) || pid <= 0)) throw problem('Invalid Pi process id', 400);
     if (!projectId) {
       const projects = this.library.list().map(({ id, name, path }) => ({ id, name, path }));
@@ -33,8 +33,11 @@ export class ExternalBridge {
     const current = this.store.state.workers.find(w => surfaceId ? w.projectId === projectId && w.surfaceId === surfaceId && w.role === 'main' : w.id === project.mainWorkerId);
     // 기록의 연결이 지금 설정에 없으면(이름을 바꿨거나 지웠으면) 기본 연결로 연다.
     const kept = current && this.workers.providers.some(p => p.id === current.provider) ? current.provider : undefined;
+    const defaultMain = defaultSelection('main', this.workers.providers);
     const spec = provider || kept ? null : requireSelection('main', this.workers.providers), selected = provider || kept || spec.connection;
-    const worker = surfaceId ? current || await this.workers.create({ projectId, provider: selected, model: model ?? spec?.model, thinkingLevel: thinkingLevel ?? spec?.thinkingLevel, role: 'main', name: 'Main '+surfaceId }) : await this.team.main(projectId, selected);
+    const defaultThinking = selected === defaultMain?.connection ? defaultMain?.thinkingLevel : undefined;
+    const initialThinking = thinkingLevel ?? spec?.thinkingLevel ?? defaultThinking ?? 'medium';
+    const worker = surfaceId ? current || await this.workers.create({ projectId, provider: selected, model: model ?? spec?.model, thinkingLevel: initialThinking, role: 'main', name: 'Main '+surfaceId }) : await this.team.main(projectId, selected);
     const existing = [...this.connections.values()].find(c => c.worker.id === worker.id);
     if (existing) {
       if (sessionId && existing.sessionId === sessionId && (!existing.pid || existing.pid===pid)) return this.description(existing);
@@ -47,7 +50,8 @@ export class ExternalBridge {
     const transport = { send: message => this.enqueue(connection, message), isAlive: () => this.connections.get(connection.id) === connection, forceStop() {}, close: async () => {} };
     const state = { transport, external: true, teamControllers: new Map(), resolve() {}, reject() {} }; state.ready = Promise.resolve(state); connection.state = state;
     this.connections.set(connection.id, connection); this.workers.children.set(worker.id, state);
-    this.workers.update(worker, { external: true, externalConnected: true, status: 'idle', retry: null, thinkingLevel, ...(model ? { model } : {}) });
+    const effectiveThinking = thinkingLevel ?? defaultThinking ?? worker.thinkingLevel ?? 'medium';
+    this.workers.update(worker, { external: true, externalConnected: true, status: 'idle', retry: null, thinkingLevel: effectiveThinking, ...(model ? { model } : {}) });
     return this.description(connection);
   }
   // capabilities.triad: 이 서버가 협의 이벤트(triad, purpose)와 주목도·모델 선택을 받는다는 표시.

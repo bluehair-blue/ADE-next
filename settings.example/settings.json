@@ -18,7 +18,10 @@
     "consult": []
   },
   "routing": {
-    "copilotFirst": false
+    "copilotFirst": false,
+    "agyFirst": false,
+    "claudeCliFirst": false,
+    "quotaReserveRatio": 0.2
   },
   "claudeExe": "",
   "widget": {

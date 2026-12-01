@@ -90,6 +90,8 @@ export class Sessions{
   if(event.type==='worker_status')return this.onWorker(worker);
   // 모델 응답마다 오는 사용량을 그 세션의 토큰 수에 더한다. 팝업의 기록 탭이 걸린 시간과 함께 보여 준다.
   if(event.type==='usage'){const used=Number(event.usage?.input??event.usage?.inputTokens??event.usage?.input_tokens??0)+Number(event.usage?.output??event.usage?.outputTokens??event.usage?.output_tokens??0),target=this.store.sessions.find(item=>item.workerId===workerId&&item.runId===(event.runId||worker.runId)&&live.has(item.status));if(target&&used>0)this.apply(target.id,{tokens:(target.tokens||0)+used});return;}
+  // 실제로 답한 길(AGY 구독, 또는 넘긴 사유와 넘어간 연결). 워커가 그 실행이 끝나기 전에 알려 온다.
+  if(event.type==='route'){const label=cut(flat(event.label),200),target=label&&this.store.sessions.find(item=>item.workerId===workerId&&item.runId===(event.runId||worker.runId)&&live.has(item.status));if(target)this.apply(target.id,{route:label});return;}
   // 위임받은 워커의 실행은 작업(task_status)에서 세션이 된다. 여기서는 지시와 손으로 시작한 실행만 다룬다.
   const runId=event.runId||worker.runId;if(!runId||event.taskId||worker.taskId&&worker.runId===runId)return;
   if(event.type==='user_message'){const session=this.instruction(workerId,runId,{status:'running'});if(session&&session.purposeSource!=='director')this.apply(session.id,{purpose:purposeFrom(event.text??event.message),purposeSource:'instruction'});return;}
@@ -118,7 +120,9 @@ export class Sessions{
   const parentConversationId=task.conversationId||(owner?.sessionFile?conversationKey(owner.sessionFile):undefined)||(owner&&task.parentSession&&this.store.root?conversationKey(path.join(this.store.root,'pi',owner.id,'sessions',task.parentSession)):undefined);
   // 의견의 목적은 그 협의의 안건이다. 안건이 아직 도착하지 않았으면 작업 제목을 쓴다.
   const agenda=opinion&&parent?.consultation?.agenda&&(!task.triad?.id||parent.consultation.id===task.triad.id)?parent.consultation.agenda:'';
-  this.apply('task:'+task.id,{
+  // 답한 길은 실행마다 다르다. 추가 지시로 새 실행이 시작되면 앞 실행의 것을 지운다.
+  const known=this.byId.get('task:'+task.id),rerun=!!known?.route&&!!task.runId&&known.runId!==task.runId;
+  this.apply('task:'+task.id,{...(rerun?{route:null}:{}),
    purpose:cut(flat(agenda||task.title||task.instruction),200),purposeSource:agenda?'agenda':'title',
    attention:task.attention||'normal',status:sessionStatus(task.status,{waiting:!!waitingOperation(worker)}),waitUntil:waitingOperation(worker)?.nextAttemptAt??null,
    runId:task.runId||null,provider:task.provider||worker?.provider||null,model:task.model||worker?.model||null,thinkingLevel:task.thinkingLevel||worker?.thinkingLevel||'medium',
@@ -381,7 +385,7 @@ export function conversationLibrary(runtime,db){
     const instruction=item.taskId?(task?.instruction!==undefined&&task?.instruction!==null?String(task.instruction):record.instruction):String(record.instruction||item.title||'');
     const savedOutput=item.taskId&&task?.output!==undefined&&task?.output!==null?String(task.output):(record.hasOutput?record.output:String(session.lastResponse??''));
     const output=isLiveRun?worker.output:savedOutput;
-    return {...item,attention:session.attention||task?.attention||'normal',tokens:session.tokens||0,summary:session.summary??null,...(session.consultation?{consultation:session.consultation}:{}),...(task?.triad||session.triad?{triad:task?.triad||session.triad}:{}),instruction,output,files:Array.isArray(task?.files)?task.files:[],interventions:Array.isArray(task?.interventions)?task.interventions:[],toolCount:record.toolCount,events:record.events,eventsTruncated:record.truncated};
+    return {...item,attention:session.attention||task?.attention||'normal',tokens:session.tokens||0,summary:session.summary??null,...(session.route?{route:session.route}:{}),...(session.consultation?{consultation:session.consultation}:{}),...(task?.triad||session.triad?{triad:task?.triad||session.triad}:{}),instruction,output,files:Array.isArray(task?.files)?task.files:[],interventions:Array.isArray(task?.interventions)?task.interventions:[],toolCount:record.toolCount,events:record.events,eventsTruncated:record.truncated};
    };
    const rawParticipants=thread.kind==='conversation'?thread.children.map(child=>({...child,role:child.kind==='opinion'?'opinion':'task'})):[{...thread,role:thread.kind==='instruction'?'director':thread.kind==='opinion'?'opinion':'task'},...thread.children.map(child=>({...child,role:child.kind==='opinion'?'opinion':'task'}))];
    // 본문과 결과물은 여기까지 한 번에(await 없이) 읽는다. 이때의 이벤트 번호를 함께 돌려줘 화면이 그 뒤에 온 이벤트만 덧붙이게 한다.

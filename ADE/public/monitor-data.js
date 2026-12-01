@@ -114,6 +114,16 @@ export function threadSummaryParts(thread, { providerLabel = id => id || '', pro
   return parts;
 }
 
+/** 응답 탭의 상태 줄: 진행 상태, 토큰 수, 실제로 답한 길(AGY 구독, 또는 넘긴 사유와 넘어간 연결). */
+export function responseStatusText(participant, statusName) {
+  const running = liveSession(participant);
+  return [
+    running ? '실시간 응답 스트리밍 중 · 맨 아래 자동 따라감' : statusName || '완료',
+    !running && participant?.tokens ? `토큰 ${Number(participant.tokens).toLocaleString('ko-KR')}` : '',
+    participant?.route || '',
+  ].filter(Boolean).join(' · ');
+}
+
 export function retryText(retry, now = Date.now()) {
   if (!retry) return '';
   const count = `${retry.attempt}/${retry.maxAttempts || 3}`;

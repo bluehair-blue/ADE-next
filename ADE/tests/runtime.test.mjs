@@ -79,7 +79,7 @@ test('failed first native turn emits its resumable session before error and mark
 });
 
 test('idle worker messages retain parent queue ownership and include delivery identifiers',()=>{
- const source=fs.readFileSync(new URL('../src/worker.mjs',import.meta.url),'utf8');assert.match(source,/if\(useNativeClaude\|\|!busy\).*message_queued.*messageId:msg.messageId/);assert.match(source,/await session.steer\(msg.message\);event\('message_received',\{messageId:msg.messageId/);assert.doesNotMatch(source,/nativeInbox/);
+ const source=fs.readFileSync(new URL('../src/worker.mjs',import.meta.url),'utf8');assert.match(source,/if\(useNativeClaude\|\|!busy\|\|agy\?\.active\|\|claudeCli\?\.active\).*message_queued.*messageId:msg.messageId/);assert.match(source,/await session.steer\(msg.message\);event\('message_received',\{messageId:msg.messageId/);assert.doesNotMatch(source,/nativeInbox/);
 });
 
 

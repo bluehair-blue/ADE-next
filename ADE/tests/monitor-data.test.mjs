@@ -95,3 +95,11 @@ test('elapsed, long duration, waiting fraction and toolGroups pair start/end eve
   assert.equal(toolActivityLine(events[0]), '↳ read 실행 중 · ADE/src/server.mjs');
   assert.equal(toolActivityLine(events[2]), '↳ 도구 read 완료');
 });
+
+test('응답 탭 상태 줄: 진행 상태, 토큰 수, 실제로 답한 길', () => {
+  const { responseStatusText } = monitorData;
+  assert.equal(responseStatusText({ status: 'completed', tokens: 12345, route: 'AGY 구독 · gemini-4-neon-medium' }, '완료'), '완료 · 토큰 12,345 · AGY 구독 · gemini-4-neon-medium');
+  assert.equal(responseStatusText({ status: 'running', tokens: 99, route: 'AGY 한도 소진 · 기존 연결 사용 → Gemini 연결' }, '진행 중'), '실시간 응답 스트리밍 중 · 맨 아래 자동 따라감 · AGY 한도 소진 · 기존 연결 사용 → Gemini 연결');
+  assert.equal(responseStatusText({ status: 'failed', route: null }, '실패'), '실패');
+  assert.equal(responseStatusText({ status: 'completed' }), '완료');
+});

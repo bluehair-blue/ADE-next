@@ -55,7 +55,7 @@ export function resolveSettings({env=process.env}={}){
  // Pi의 models.json 형식. 로컬·오픈 웨이트 모델과 호환 엔드포인트, Pi가 아직 모르는 모델을 더한다.
  const ownModels=dir&&path.join(dir,'models.json'),modelsFile=ownModels&&fs.existsSync(ownModels)?ownModels:null;
  return {settingsDir:dir,runtimeDir,port,mcpConfigPath,policyFile,skillsDir,projects:resolveProjects(file.projects,env),
-  connections,modelsFile,defaults:resolveDefaults(file.defaults,connections),routing:resolveRouting(file.routing),claudeExe:filled(file.claudeExe)?expandPath(file.claudeExe,env):null};
+  connections,modelsFile,defaults:resolveDefaults(file.defaults,connections),routing:resolveRouting(file.routing),claudeExe:filled(file.claudeExe)?expandPath(file.claudeExe,env):null,agyExe:filled(file.agyExe)?expandPath(file.agyExe,env):null};
 }
 
 const CONNECTION_ID=/^[a-zA-Z0-9_-]{1,40}$/;
@@ -93,10 +93,16 @@ function resolveDefaults(value={},connections){
  if(main&&connections.find(connection=>connection.id===main.connection)?.transport==='claude-cli')throw Error('settings.json defaults.main: Claude Code를 실행하는 연결은 Pi 메인이 될 수 없습니다.');
  return {main,worker:filled(value.worker)?selection(value.worker,'defaults.worker',ids):null,consult:list(value.consult,'defaults.consult',(entry,name)=>selection(entry,name,ids))};
 }
+export const DEFAULT_QUOTA_RESERVE_RATIO=0.2;
 function resolveRouting(value={}){
  plainObject(value,'routing');
- if(filled(value.copilotFirst)&&typeof value.copilotFirst!=='boolean')throw Error('settings.json routing.copilotFirst: true나 false입니다.');
- return {copilotFirst:value.copilotFirst===true};
+ for(const key of ['copilotFirst','agyFirst','claudeCliFirst'])if(filled(value[key])&&typeof value[key]!=='boolean')throw Error(`settings.json routing.${key}: true나 false입니다.`);
+ let quotaReserveRatio=DEFAULT_QUOTA_RESERVE_RATIO;
+ if(filled(value.quotaReserveRatio)){
+  if(typeof value.quotaReserveRatio!=='number'||!Number.isFinite(value.quotaReserveRatio)||value.quotaReserveRatio<0||value.quotaReserveRatio>=1)throw Error('settings.json routing.quotaReserveRatio: 0 이상 1 미만의 숫자입니다.');
+  quotaReserveRatio=value.quotaReserveRatio;
+ }
+ return {copilotFirst:value.copilotFirst===true,agyFirst:value.agyFirst===true,claudeCliFirst:value.claudeCliFirst===true,quotaReserveRatio};
 }
 
 function list(value,name,item){

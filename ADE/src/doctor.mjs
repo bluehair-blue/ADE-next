@@ -73,6 +73,13 @@ export async function collect({live=false}={}){
  add(settings.policyFile?(fs.existsSync(settings.policyFile)?OK:BAD):WARN,'개인 지침(policyFile)',settings.policyFile?`${settings.policyFile}${fs.existsSync(settings.policyFile)?'':' (없음)'}`:'비어 있음(지침 없이 지시)',settings.policyFile&&!fs.existsSync(settings.policyFile)?'파일을 만들거나 policyFile을 비우세요. 지정한 파일이 없으면 워커가 지시를 보내지 않습니다.':undefined);
  if(settings.skillsDir)add(fs.existsSync(settings.skillsDir)?OK:WARN,'공용 스킬(skillsDir)',settings.skillsDir+(fs.existsSync(settings.skillsDir)?'':' (없음)'));
  add(OK,'모델 추가 파일',settings.modelsFile??'없음(Pi 내장 목록만)');
+ if(settings.routing.agyFirst){
+  const {agyExecutable}=await import('./agy-cli.mjs'),agy=agyExecutable({configured:settings.agyExe}),version=agy&&run(agy,['--version']);
+  add(version?.ok?OK:WARN,'AGY 먼저(routing.agyFirst)',!agy?'실행 파일 없음(기존 연결로 보냄)':version.ok?`${agy} ${firstLine(version.out)}`:`${agy} 실행 실패: ${firstLine(version.out)}`,version?.ok?undefined:'AGY CLI를 설치하거나 settings.json의 agyExe에 실행 파일 경로를 적으세요.');
+  // ADE는 Google 자격 변수를 빼고 AGY를 띄우지만, gcloud가 사용자 폴더에 둔 기본 자격 파일은 AGY가 스스로 찾을 수 있다.
+  const gcloudDefault=process.env.APPDATA&&path.join(process.env.APPDATA,'gcloud','application_default_credentials.json');
+  if(gcloudDefault&&fs.existsSync(gcloudDefault))add(WARN,'AGY와 gcloud 기본 자격',`${gcloudDefault}가 있습니다. AGY의 구독 로그인이 풀리면 이 자격으로 Vertex 요금이 나갈 수 있습니다.`,'AGY를 열어 구독 계정으로 로그인돼 있는지 확인하세요.');
+ }
 
  // 연결
  const vertexKey=process.env.GOOGLE_APPLICATION_CREDENTIALS;

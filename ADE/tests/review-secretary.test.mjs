@@ -98,6 +98,27 @@ test('CLI writes review to stdout, metadata and cut answer to stderr',async t=>{
  assert.match(stderr.text,/gemini\/gemini-4-neon · 경로 기존 연결 직접 · 추론 high · [\d.]+초 · 재시도 0번 · usage \{"input":7,"output":9\}/);assert.match(stderr.text,/stopReason=length/);assert.equal(state.closed,1);
 });
 
+test('with AGY first, its answer ends the review without opening the runtime, and a refusal is reported before the usual connection answers',async()=>{
+ const asked=[],answered=fakeRuntime([ok('never')]);let opened=0;
+ const stdout=sink(),stderr=sink();
+ const code=await main(['--ask','빠진 경우'],{stdin:pipedInput('+diff line\n'),stdout,stderr,runtimeFactory:async options=>{opened++;return answered.factory(options);},
+  agyFirst:async input=>{asked.push(input);return {status:'ok',model:'gemini-4-neon-high',text:'결론: AGY가 봄',usage:{input_tokens:9,output_tokens:3}};}});
+ assert.equal(code,0);assert.equal(stdout.text,'결론: AGY가 봄\n');assert.equal(opened,0);
+ assert.deepEqual([asked[0].provider,asked[0].model,asked[0].thinking],['google-vertex','gemini-4-neon','high'],'the connection id is resolved to its provider');assert.ok(asked[0].prompt.startsWith(REVIEW_SYSTEM_PROMPT+'\n\n검토 요청:\n빠진 경우'));assert.match(asked[0].prompt,/1\| \+diff line/);
+ assert.match(stderr.text,/^검토 비서: AGY 구독\/gemini-4-neon-high · 추론 high · [\d.]+초 · usage \{"input_tokens":9,"output_tokens":3\}\n$/);
+ const fallback=fakeRuntime([ok('결론: 기존 연결이 봄')]),out=sink(),err=sink();
+ assert.equal(await main(['--ask','q'],{stdin:pipedInput(''),stdout:out,stderr:err,runtimeFactory:fallback.factory,agyFirst:async()=>({status:'exhausted',model:'gemini-4-neon-high',recheckAt:Date.now()+3600_000,message:'RESOURCE_EXHAUSTED (code 429)'})}),0);
+ assert.equal(out.text,'결론: 기존 연결이 봄\n');assert.equal(fallback.state.calls.length,1);
+ assert.match(err.text,/^검토 비서: AGY 한도 소진 · 기존 연결 사용 · .+에 다시 확인 \(RESOURCE_EXHAUSTED \(code 429\)\)\n검토 비서: gemini\/gemini-4-neon · 경로 기존 연결 직접/);
+ // AGY 쪽에서 예외가 나도 기존 연결이 답하고, 여러 줄 오류는 한 줄로 알린다.
+ const thrown=fakeRuntime([ok('결론: 넘어옴')]),thrownOut=sink(),thrownErr=sink();
+ assert.equal(await main(['--ask','q'],{stdin:pipedInput(''),stdout:thrownOut,stderr:thrownErr,runtimeFactory:thrown.factory,agyFirst:async()=>{throw new Error('quota file\nlocked');}}),0);
+ assert.equal(thrownOut.text,'결론: 넘어옴\n');assert.match(thrownErr.text,/^검토 비서: AGY 오류 · 기존 연결 사용 \(quota file locked\)\n/);
+ const withDenied=sink();await main(['--ask','q'],{stdin:pipedInput(''),stdout:sink(),stderr:withDenied,agyFirst:async()=>({status:'ok',model:'gemini-4-neon-high',text:'답',usage:{},deniedActions:['ReadFile']})});assert.match(withDenied.text,/초 · 거절된 도구 ReadFile · usage/);
+ // 설정에서 켜지 않으면 AGY를 찾지도 알리지도 않는다(검사 설정에는 routing.agyFirst가 없다).
+ const plain=sink();await main(['--ask','q'],{stdin:pipedInput(''),stdout:sink(),stderr:plain,runtimeFactory:fakeRuntime([ok('x')]).factory});assert.doesNotMatch(plain.text,/AGY/);
+});
+
 test('CLI exit codes: usage and input errors are 2, model failure is 1',async t=>{
  const root=tempDir(t);
  for(const argv of [[],['--file','x'],['--ask','q','--unknown'],['--ask','q','--file',path.join(root,'missing.txt')]]){

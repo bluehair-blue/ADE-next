@@ -24,7 +24,7 @@ function cleanEnv(extra={}){const env={...process.env};for(const name of adeName
 function writeSettings(dir,data){fs.writeFileSync(path.join(dir,'settings.json'),'﻿'+JSON.stringify(data));}
 
 const noProjects={workspaceRoot:null,roots:[],paths:[],newProjectDir:null,notes:null,indexSkip:[]};
-const noConnections={connections:[],modelsFile:null,defaults:{main:null,worker:null,consult:[]},routing:{copilotFirst:false},claudeExe:null};
+const noConnections={connections:[],modelsFile:null,defaults:{main:null,worker:null,consult:[]},routing:{copilotFirst:false,agyFirst:false,claudeCliFirst:false,quotaReserveRatio:0.2},claudeExe:null,agyExe:null};
 const defaultsFor=dir=>({settingsDir:dir,runtimeDir:path.join(repoRoot,'runtime'),port:47950,mcpConfigPath:path.join(repoRoot,'runtime','mcp-config.toml'),policyFile:null,skillsDir:null,projects:noProjects,...noConnections});
 
 test('a settings folder without settings.json starts on the defaults',t=>{
@@ -77,14 +77,14 @@ test('a broken settings file or port stops with the file named',t=>{
 test('connections, defaults and routing are read with their rules and wrong shapes are named',t=>{
  const dir=tempDir(t),env=cleanEnv({CODEXNEXT_SETTINGS_DIR:dir});
  writeSettings(dir,{connections:[{id:'mine',provider:'openai',model:'gpt-x'},{id:'cli',label:'Claude Code',provider:'anthropic',transport:'claude-cli'},{id:'local',provider:'ollama'}],
-  defaults:{main:'mine',worker:{connection:'local',model:'qwen',thinkingLevel:'low'},consult:['cli',{connection:'local'}]},routing:{copilotFirst:true},claudeExe:'~/bin/claude.exe'});
+  defaults:{main:'mine',worker:{connection:'local',model:'qwen',thinkingLevel:'low'},consult:['cli',{connection:'local'}]},routing:{copilotFirst:true,agyFirst:true,claudeCliFirst:true,quotaReserveRatio:0.25},claudeExe:'~/bin/claude.exe',agyExe:'~/bin/agy.exe'});
  const settings=resolveSettings({env});
  assert.deepEqual(settings.connections,[{id:'mine',label:'mine',provider:'openai',model:'gpt-x',transport:'pi'},{id:'cli',label:'Claude Code',provider:'anthropic',model:null,transport:'claude-cli'},{id:'local',label:'local',provider:'ollama',model:null,transport:'pi'}]);
  assert.deepEqual(settings.defaults,{main:{connection:'mine'},worker:{connection:'local',model:'qwen',thinkingLevel:'low'},consult:[{connection:'cli'},{connection:'local'}]});
- assert.deepEqual(settings.routing,{copilotFirst:true});assert.equal(settings.claudeExe,path.join(env.USERPROFILE,'bin','claude.exe'));
+ assert.deepEqual(settings.routing,{copilotFirst:true,agyFirst:true,claudeCliFirst:true,quotaReserveRatio:0.25});assert.equal(settings.claudeExe,path.join(env.USERPROFILE,'bin','claude.exe'));assert.equal(settings.agyExe,path.join(env.USERPROFILE,'bin','agy.exe'));
  for(const [data,where] of [[{connections:[{id:'a b',provider:'x'}]},'connections[0].id'],[{connections:[{id:'a',provider:'x'},{id:'a',provider:'y'}]},'connections[1].id'],[{connections:[{id:'a'}]},'connections[0].provider'],
   [{connections:[{id:'a',provider:'x',transport:'ssh'}]},'connections[0].transport'],[{connections:[{id:'a',provider:'x'}],defaults:{main:'b'}},'defaults.main.connection'],[{defaults:{worker:{connection:'a',thinkingLevel:'huge'}}},'defaults.worker.thinkingLevel'],
-  [{routing:{copilotFirst:'yes'}},'routing.copilotFirst'],[{connections:[{id:'cli',provider:'anthropic',transport:'claude-cli'}],defaults:{main:'cli'}},'defaults.main'],[{defaults:null},'defaults'],[{connections:{}},'connections']]){
+  [{routing:{copilotFirst:'yes'}},'routing.copilotFirst'],[{routing:{agyFirst:1}},'routing.agyFirst'],[{routing:{claudeCliFirst:'yes'}},'routing.claudeCliFirst'],[{routing:{quotaReserveRatio:1}},'routing.quotaReserveRatio'],[{routing:{quotaReserveRatio:-0.1}},'routing.quotaReserveRatio'],[{connections:[{id:'cli',provider:'anthropic',transport:'claude-cli'}],defaults:{main:'cli'}},'defaults.main'],[{defaults:null},'defaults'],[{connections:{}},'connections']]){
   writeSettings(dir,data);assert.throws(()=>resolveSettings({env}),error=>error.message.includes(where),where);
  }
 });
@@ -133,7 +133,7 @@ test('Settings.ps1 reads the same values as settings.mjs',{skip:process.platform
  ];
  for(const extra of cases){
   const env=cleanEnv(extra);
-  let expected;try{const {connections,modelsFile,defaults,routing,claudeExe,...scriptPart}=resolveSettings({env});expected=scriptPart;}catch(error){expected={error:true};}
+  let expected;try{const {connections,modelsFile,defaults,routing,claudeExe,agyExe,...scriptPart}=resolveSettings({env});expected=scriptPart;}catch(error){expected={error:true};}
   const actual=await run('powershell.exe',['-NoProfile','-NonInteractive','-Command',`[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); . '${settingsScript.replace(/'/g,"''")}'; Get-CodexNextSettings | ConvertTo-Json -Compress -Depth 6`],{env,windowsHide:true}).then(({stdout})=>JSON.parse(stdout),()=>({error:true}));
   assert.deepEqual(actual,expected,JSON.stringify(extra));
  }

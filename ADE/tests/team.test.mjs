@@ -107,8 +107,22 @@ test('queued Claude intervention starts followup before declaring the delegated 
   await until(() => workers.runs.length === 2); await tick();
   assert.equal(settled, false); assert.equal(task.status, 'running');
   assert.deepEqual(workers.runs[1].inbox, [{ text: 'Include correction' }]);
+  // 추가 지시로 다시 띄운 실행만 앞 대화에 기대는 실행으로 표시된다(워커가 AGY로 먼저 보낼지 정하는 값).
+  assert.deepEqual(workers.runs.map(run => [run.taskId, run.continuation]), [[task.id, undefined], [task.id, true]]);
   workers.finish(workers.runs[1], 'revised draft');
   assert.equal((await pending).tasks[0].output, 'revised draft');
+});
+
+test('a task the director pins to a worker leans on that worker\'s earlier conversation; an automatically reused worker does not', async t => {
+  const { team, workers } = setup(t), main = await team.main('p1');
+  const first = team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'gemini', instruction: 'Draft' }] });
+  await until(() => workers.runs.length === 1); workers.finish(workers.runs[0], 'draft'); await first;
+  const reused = team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'gemini', instruction: 'Unrelated' }] });
+  await until(() => workers.runs.length === 2); workers.finish(workers.runs[1], 'done'); await reused;
+  const pinned = team.request(main.id, 'delegate_tasks', { tasks: [{ provider: 'gemini', instruction: 'Extend the draft', workerId: workers.runs[0].id }] });
+  await until(() => workers.runs.length === 3); workers.finish(workers.runs[2], 'extended'); await pinned;
+  assert.equal(new Set(workers.runs.map(run => run.id)).size, 1, 'the same worker served all three');
+  assert.deepEqual(workers.runs.map(run => run.continuation), [undefined, undefined, true]);
 });
 
 test('recovery interrupts active tasks without replay and preserves finished work', t => {
