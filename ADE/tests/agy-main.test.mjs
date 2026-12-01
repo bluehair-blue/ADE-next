@@ -6,7 +6,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { evaluateAcpPermission, createAgyAcpClient } from '../src/agy-acp-client.mjs';
-import { installAgyMain, createAdeToolBridge, buildPriorContextPreface } from '../src/agy-main.mjs';
+import { installAgyMain, createAdeToolBridge, buildPriorContextPreface, guardContinuationPrompt } from '../src/agy-main.mjs';
 import { recordAgyUsage } from '../src/agy-cli.mjs';
 
 function tempDir(t) {
@@ -302,6 +302,83 @@ test('installAgyMain ends a turn that stops inside a tool call without leaving a
   assert.deepEqual([last.stopReason, last.errorMessage], ['error', '연결이 끊겼습니다']);
 
   await agyMain.dispose();
+});
+
+test('installAgyMain re-prompts the same AGY session when a command-guard refusal ends the turn', async t => {
+  const runtimeDir = tempDir(t);
+  const block = { command: 'Remove-Item -Recurse -Force $tmp', verdict: { decision: 'handoff', rule: '폴더 삭제', message: '[차단: 폴더 삭제] 사용자가 직접 실행합니다.' } };
+  const bridgeFactory = async () => ({ mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, close: async () => {} });
+  // script(호출 순번, {onUpdate, refuse})가 그 지시에서 AGY가 한 일을 흉내 내고 stopReason을 돌려준다.
+  const run = async script => {
+    const { session, events } = createMockSession();
+    const prompts = [], warned = [];
+    const clientFactory = ({ onUpdate, onGuardBlock }) => ({
+      get running() { return true; },
+      async prompt({ promptBlocks }) {
+        prompts.push(promptBlocks.map(part => part.text).join('\n'));
+        const refuse = () => {
+          onUpdate({ sessionUpdate: 'tool_call', toolCallId: `tc-${prompts.length}`, name: 'run_command', args: { CommandLine: block.command }, status: 'pending' });
+          onGuardBlock(block);
+          onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: `tc-${prompts.length}`, name: 'run_command', status: 'failed', rawOutput: 'user denied permission' });
+        };
+        const stopReason = script(prompts.length, { onUpdate, refuse }) ?? 'end_turn';
+        return { stopReason, usage: { inputTokens: 100, outputTokens: 10, totalTokens: 110 } };
+      },
+      close() {},
+    });
+    const agyMain = installAgyMain({
+      session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe', getTools: () => [], clientFactory, bridgeFactory,
+      refreshUsage: () => null, onGuardBlock: info => warned.push(info.verdict.message),
+    });
+    await session.agent.runPromptMessages([{ role: 'user', content: '지시', timestamp: 1 }]);
+    await agyMain.dispose();
+    return { prompts, warned, events, last: session.agent.state.messages.at(-1) };
+  };
+  const say = (onUpdate, text) => onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+
+  // 차단으로 끊기면 사유를 실어 한 번 더 지시하고, 그 답으로 턴을 닫는다. 사용량은 두 지시를 더한다.
+  const resumed = await run((call, { onUpdate, refuse }) => {
+    if (call === 1) { say(onUpdate, '검증합니다.'); refuse(); } else say(onUpdate, '나머지를 마쳤습니다.');
+  });
+  assert.equal(resumed.prompts.length, 2);
+  assert.match(resumed.prompts[1], /Remove-Item -Recurse -Force \$tmp/);
+  assert.match(resumed.prompts[1], /\[차단: 폴더 삭제\] 사용자가 직접 실행합니다\./);
+  assert.deepEqual(resumed.warned, [block.verdict.message]);
+  assert.equal(resumed.last.content.map(part => part.text).join(''), '나머지를 마쳤습니다.');
+  // totalTokens는 컨텍스트 크기로 읽히므로 더하지 않고 마지막 지시의 값을 둔다.
+  assert.deepEqual([resumed.last.stopReason, resumed.last.usage.input, resumed.last.usage.output, resumed.last.usage.totalTokens], ['stop', 200, 20, 110]);
+  assert.equal(resumed.events.filter(e => e.type === 'turn_end').length, 1);
+
+  // 막힌 명령을 되풀이해도 다시 지시하는 것은 세 번까지다. 그 뒤에는 앞선 글이 있어도 차단 문구를 답으로 남기고 끝낸다.
+  const stubborn = await run((call, { onUpdate, refuse }) => { if (call === 1) say(onUpdate, '검증합니다.'); refuse(); });
+  assert.equal(stubborn.prompts.length, 4);
+  assert.equal(stubborn.last.content.map(part => part.text).join(''), block.verdict.message);
+
+  // 차단 뒤에 빈 줄만 온 것은 답이 아니다.
+  const blank = await run((call, { onUpdate, refuse }) => { if (call === 1) { refuse(); say(onUpdate, '\n\n'); } else say(onUpdate, '끝'); });
+  assert.equal(blank.prompts.length, 2);
+
+  // 이어가다 오류로 끊기면 앞선 지시의 사용량은 남긴다.
+  const broken = await run((call, { refuse }) => { if (call === 1) return void refuse(); throw new Error('연결이 끊겼습니다'); });
+  assert.deepEqual([broken.last.stopReason, broken.last.errorMessage, broken.last.usage.input], ['error', '연결이 끊겼습니다', 100]);
+
+  // 차단 뒤에 모델이 스스로 글을 이어 냈으면 다시 지시하지 않는다.
+  const answered = await run((call, { onUpdate, refuse }) => { refuse(); say(onUpdate, '사용자에게 넘깁니다.'); });
+  assert.equal(answered.prompts.length, 1);
+
+  // 사용자가 멈춘 턴은 이어가지 않는다.
+  const cancelled = await run((call, { refuse }) => { refuse(); return 'cancelled'; });
+  assert.deepEqual([cancelled.prompts.length, cancelled.last.stopReason], [1, 'aborted']);
+});
+
+test('guardContinuationPrompt quotes each refused command with its guard message', () => {
+  const text = guardContinuationPrompt([
+    { command: 'git push origin main', verdict: { message: '[차단: 외부 반영] 사용자가 직접 실행합니다.' } },
+    { command: 'x'.repeat(2500), verdict: {} },
+  ]);
+  assert.ok(text.includes('```\ngit push origin main\n```\nGuard message:\n[차단: 외부 반영] 사용자가 직접 실행합니다.'));
+  assert.ok(text.includes('x'.repeat(2000) + '\n[truncated]\n```\nGuard message:\nThis command is not allowed here.'));
+  assert.ok(!text.includes('x'.repeat(2001)));
 });
 
 test('buildPriorContextPreface keeps the last of consecutive assistant messages as that turn\'s answer', () => {
