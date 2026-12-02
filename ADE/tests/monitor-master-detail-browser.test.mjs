@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
 import { createApp } from '../src/server.mjs';
 import {fixtureProjects} from './fixtures/workspace.mjs';
@@ -278,6 +279,87 @@ test('completed instruction stays in place, artifact previews never get hijacked
   await page.waitForFunction(() => document.querySelector('.thread-item[data-thread-id="run:main-p0:r-inst"]')?.dataset.status === 'completed');
   const orderAfter = await page.$$eval('.thread-item', nodes => nodes.map(n => n.dataset.threadId));
   assert.deepEqual(orderAfter, orderBefore, 'completed instruction stays in its exact list position');
+});
+
+test('a run shows every message the director wrote, and file links in responses and documents open as previews', { timeout: 60000 }, async t => {
+  const { app, browser, project, projectDir } = await openRealMonitor(t);
+  fs.mkdirSync(path.join(projectDir, 'docs'));
+  fs.writeFileSync(path.join(projectDir, 'docs', 'index.md'), '# 색인 문서\n\n[문서 B로](../doc-b.md)\n');
+  // 한 실행에서 디렉터가 세 번 말했다: 도구 앞의 메모, 최종 보고, 위임 결과가 도착한 뒤의 후속 답. 끝에 실려 오는 글은 마지막 것뿐이다.
+  const event = (type, data = {}) => app.store.event(type, { workerId: 'main-p0', projectId: project.id, runId: 'r-many', ...data });
+  const indexUrl = pathToFileURL(path.join(projectDir, 'docs', 'index.md')).href;
+  event('run_started'); event('user_message', { text: '여러 번 답하는 지시' });
+  event('output', { delta: '먼저 자료를 읽겠습니다.' }); event('usage');
+  event('output', { delta: ' ## 최종 보고\n\n' + '본문 줄입니다.\n\n'.repeat(60) + `[문서 A](doc-a.md) · [색인](${indexUrl}#L1-L3) · [없는 파일](missing.md)` }); event('usage');
+  event('output', { delta: ' 도착한 검토를 반영했습니다.' }); event('usage');
+  event('run_finished', { text: '도착한 검토를 반영했습니다.' });
+
+  const page = await browser.newPage({ viewport: { width: 1680, height: 960 } });
+  const errors = [], openPosts = [];
+  page.on('pageerror', err => errors.push(err.message));
+  page.on('request', req => { if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/artifact/open') openPosts.push(req.postDataJSON()); });
+  const loaded = key => page.waitForFunction(value => document.querySelector('.session-reader[open]')?.dataset.loadedKey === value, key);
+  const scrollTop = () => page.locator('#reader-body').evaluate(el => el.scrollTop);
+  await page.goto(`${app.url}/monitor.html?project=${encodeURIComponent(project.id)}&session=${encodeURIComponent('run:main-p0:r-many')}`);
+  await loaded('run:main-p0:r-many');
+
+  const parts = page.locator('.run-output-stream > .response-part');
+  assert.equal(await parts.count(), 3);
+  assert.equal((await parts.nth(0).locator('.markdown-body').textContent()).trim(), '먼저 자료를 읽겠습니다.');
+  assert.equal(await parts.nth(1).locator('h2').textContent(), '최종 보고');
+  assert.equal((await parts.nth(2).locator('.markdown-body').textContent()).trim(), '도착한 검토를 반영했습니다.');
+  assert.equal(await parts.locator('.response-part-time').evaluateAll(nodes => nodes.filter(node => node.offsetHeight > 0 && node.textContent).length), 3, 'each message shows when it was written');
+  // 열면 마지막 응답이 보인다. 앞 응답은 위로 올리면 있다.
+  assert.ok(await scrollTop() > 0);
+  assert.equal(await parts.nth(2).evaluate(node => { const box = node.getBoundingClientRect(), view = document.querySelector('#reader-body').getBoundingClientRect(); return box.top >= view.top && box.bottom <= view.bottom; }), true);
+
+  // 넓은 화면: 응답 속 파일 링크는 옆 미리보기에 열리고, 그 문서 속 상대 링크는 문서의 폴더에서 풀린다.
+  await parts.nth(1).locator('a[data-file-link]', { hasText: '문서 A' }).click();
+  await page.waitForFunction(() => document.querySelector('#pinned-content')?.textContent.includes('문서 A v1'));
+  assert.deepEqual(openPosts.at(-1), { projectId: project.id, link: 'doc-a.md' });
+  await parts.nth(1).locator('a[data-file-link]', { hasText: '색인' }).click();
+  await page.waitForFunction(() => document.querySelector('#pinned-content')?.textContent.includes('색인 문서'));
+  await page.locator('#pinned-content a[data-file-link]').click();
+  await page.waitForFunction(() => document.querySelector('#pinned-content')?.textContent.includes('문서 B'));
+  assert.deepEqual(openPosts.at(-1), { projectId: project.id, link: '../doc-b.md', from: path.join('docs', 'index.md') });
+  assert.equal(await parts.count(), 3, 'the response stays beside the preview');
+  await parts.nth(1).locator('a[data-file-link]', { hasText: '없는 파일' }).click();
+  await page.waitForFunction(() => /파일이 없습니다/.test(document.querySelector('#notice:not([hidden])')?.textContent || ''));
+
+  // 옆 미리보기 열이 없는 폭: 보기 자리에 열리고, 닫으면 읽던 자리로 돌아온다.
+  await page.setViewportSize({ width: 1424, height: 901 });
+  const link = parts.nth(1).locator('a[data-file-link]', { hasText: '문서 A' });
+  await link.scrollIntoViewIfNeeded();
+  const readingAt = await scrollTop();
+  await link.focus();
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#preview')?.textContent.includes('문서 A v1'));
+  assert.equal(await page.locator('#reader-title').textContent(), 'doc-a.md');
+  await page.locator('.file-close-btn').click();
+  await parts.nth(2).waitFor();
+  assert.equal(await parts.count(), 3);
+  assert.equal(await scrollTop(), readingAt);
+
+  // 진행 중인 실행: 메시지가 끝났다는 알림 뒤의 출력은 새 응답이 되고, 끝날 때 오는 글이 앞 응답을 덮지 않는다.
+  await page.locator('.thread-item[data-thread-id="run:main-p0:r-inst"] .thread-row').click();
+  await loaded('run:main-p0:r-inst');
+  assert.equal(await parts.count(), 1);
+  const mainWorker = app.workers.get('main-p0');
+  app.workers.applyExecutionEvent(mainWorker, {}, { type: 'usage', runId: 'r-inst' });
+  app.workers.applyExecutionEvent(mainWorker, {}, { type: 'output', runId: 'r-inst', delta: ' 둘째 ' });
+  app.workers.applyExecutionEvent(mainWorker, {}, { type: 'output', runId: 'r-inst', delta: '응답입니다.' });
+  await page.waitForFunction(() => document.querySelectorAll('.run-output-stream > .response-part').length === 2);
+  app.workers.applyExecutionEvent(mainWorker, {}, { type: 'usage', runId: 'r-inst' });
+  app.workers.applyExecutionEvent(mainWorker, {}, { type: 'run_finished', runId: 'r-inst', text: '둘째 응답입니다.' });
+  await page.waitForFunction(() => document.querySelector('.thread-item[data-thread-id="run:main-p0:r-inst"]')?.dataset.status === 'completed');
+  assert.equal(await parts.count(), 2);
+  assert.equal(await parts.nth(0).locator('h2').textContent(), '개편 진행 중');
+  assert.equal((await parts.nth(1).locator('.markdown-body').textContent()).trim(), '둘째 응답입니다.');
+  // 끝난 뒤 다시 읽어도 같은 모양이다.
+  await page.reload();
+  await loaded('run:main-p0:r-inst');
+  assert.equal(await parts.count(), 2);
+  assert.deepEqual(errors, []);
 });
 
 test('cross-review fixes: seq-safe streaming switches, visibility file retention, foreign-project isolation, >200 search/filter/counts, 260-turn conversations, and manual-only single read requests', { timeout: 120000 }, async t => {

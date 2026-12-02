@@ -312,10 +312,35 @@ test('reader response, markdown artifact preview, code copy, selection copy and 
   });
   assert.deepEqual(safety, { strong: '100% 비교 시트 (sheet.png)', scripts: 0, unsafe: false });
 
+  // 파일 링크는 주소를 data-file-link에 두고, 웹 링크만 href를 가지며, 열 수 없는 링크는 글만 남는다.
+  const links = await page.evaluate(async () => {
+    const { markdownHTML } = await import('/markdown.js');
+    const render = (source, options) => { const div = document.createElement('div'); div.innerHTML = markdownHTML(source, options); return div; };
+    const div = render('[가](file:///E:/x/y%20z.md#L5-L9) [나](docs/a.md) [다](E:/x/a.md) [라](README.md:10) [마](https://example.org/p) [바](#top) [사](vscode://file/x) [아](javascript:alert(1))');
+    return {
+      anchors: [...div.querySelectorAll('a')].map(a => [a.textContent, a.dataset.fileLink ?? null, a.getAttribute('href'), a.getAttribute('role'), a.tabIndex]),
+      text: div.textContent.trim(),
+      passive: [...render('[나](docs/a.md) [마](https://example.org/p)', { interactive: false }).querySelectorAll('a')].map(a => [a.hasAttribute('href'), a.hasAttribute('data-file-link')]),
+    };
+  });
+  assert.deepEqual(links.anchors, [
+    ['가', 'file:///E:/x/y%20z.md#L5-L9', null, 'link', 0],
+    ['나', 'docs/a.md', null, 'link', 0],
+    ['다', 'E:/x/a.md', null, 'link', 0],
+    ['라', 'README.md:10', null, 'link', 0],
+    ['마', null, 'https://example.org/p', null, 0],
+  ]);
+  assert.equal(links.text, '가 나 다 라 마 바 사 아');
+  assert.deepEqual(links.passive, [[false, false], [false, false]]);
+  // 파일 링크를 낀 선택을 복사하면 링크 주소가 따라 나간다.
+  assert.equal(await selectAndCopy(page, stream + ' p:last-of-type'), '[참조](./guide.md)');
+
   // 결과물 탭의 인라인 마크다운 미리보기
   await page.locator('[data-tab="artifacts"]').click();
   await page.locator('#preview h1').waitFor();
-  assert.equal(await page.locator('#preview a').getAttribute('href'), f.url + '/guide.md');
+  // 문서 속 상대 경로 링크는 그 문서의 폴더에서 푸는 파일 링크다(미리보기 주소에 이어 붙인 웹 주소가 아니다).
+  assert.equal(await page.locator('#preview a').getAttribute('data-file-link'), './guide.md');
+  assert.equal(await page.locator('#preview a').getAttribute('href'), null);
   await page.locator('#preview [data-markdown-copy]').click();
   assert.equal(await page.evaluate(async () => (await navigator.clipboard.readText()).replace(/\r\n/g, '\n')), richMarkdown);
   assert.deepEqual(f.errors, []);

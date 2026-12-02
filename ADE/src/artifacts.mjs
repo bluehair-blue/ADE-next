@@ -2,8 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {createPreviewServer,previewTypes} from './platform/preview-server.mjs';
-import {resolveInside} from './library.mjs';
-const supported=/\.(?:html?|png|jpe?g|gif|webp|svg|avif|pdf|mp4|webm|mp3|wav|txt|md|json|csv|js|mjs|ts|tsx|jsx|css|py|ps1)$/i;
+import {inside,resolveInside} from './library.mjs';
+import {localFileReference} from './pi-file-links.mjs';
+// 글로 읽을 수 있는 소스·설정 파일. 화면이 원문 그대로 보여 준다.
+const textFiles='txt|md|json|jsonl|csv|log|ya?ml|toml|ini|xml|js|mjs|cjs|ts|mts|cts|tsx|jsx|css|scss|vue|svelte|py|ps1|psm1|sh|bat|cmd|sql|rs|go|java|kt|cs|c|h|cpp|hpp|rb|php|lua|swift|diff|patch';
+const supported=new RegExp(`\\.(?:html?|png|jpe?g|gif|webp|svg|avif|pdf|mp4|webm|mp3|wav|${textFiles})$`,'i');
 const hidden=/(^|[\\/])(?:node_modules|\.git|\.env(?:\.[^\\/]*)?|\.agents|\.codex|\.claude|\.pi|credentials?|secrets?|auth\.json)([\\/]|$)/i;
 function artifactKey(projectId,relative){
  return projectId+'\0'+path.normalize(relative).toLowerCase();
@@ -44,6 +47,18 @@ export class Artifacts{
  return a;}
  // 사용자가 화면에서 연 파일. 마지막으로 연 하나만 지켜보다가 밖에서 바뀌면 다시 등록해, 열려 있는 미리보기가 새 내용을 읽게 한다.
  open(projectId,relative){const a=this.register(projectId,relative);if(!a)return null;this.follow(projectId,a.path);return a;}
+ // 응답이나 문서에 걸린 파일 링크를 연다. 주소는 projectId의 폴더(문서 속 링크면 그 문서 from이 있는 폴더)를 기준으로 풀고, 그 파일을 품은 프로젝트의 결과물로 연다.
+ openLink(projectId,link,from){
+  const project=this.library.get(projectId),base=from?path.dirname(resolveInside(project.path,from)):project.path;
+  const file=typeof link==='string'?localFileReference(link,base)?.file:undefined;
+  if(!file)throw new Error('파일을 가리키는 링크가 아닙니다.');
+  const owner=this.library.list().filter(candidate=>inside(candidate.path,file)).sort((a,b)=>b.path.length-a.path.length)[0];
+  if(!owner)throw new Error('등록된 프로젝트 폴더 밖의 파일입니다: '+file);
+  const stat=fs.statSync(file,{throwIfNoEntry:false});
+  if(!stat)throw new Error('파일이 없습니다: '+file);
+  if(stat.isDirectory())throw new Error('폴더는 미리보기로 열 수 없습니다: '+file);
+  return this.open(owner.id,path.relative(owner.path,file));
+ }
  follow(projectId,relative){
   this.unfollow();const file=resolveInside(this.library.get(projectId).path,relative),name=path.basename(file).toLowerCase(),opened={};
   // 감시를 푼 뒤에 늦게 도착한 알림은 버린다. 지워진 파일은 register가 null을 돌려주고, 그사이 프로젝트가 빠졌으면 던진다.

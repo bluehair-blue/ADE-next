@@ -28,6 +28,10 @@ test('Pi renders clickable labels for Windows project files without changing mes
  assert.equal(piFileTarget(doc+':7:3',cwd,{literal:true}),codeURL+':7:3');
  assert.equal(piFileTarget('file://remote/share/file.md',cwd),undefined);
  assert.equal(piFileTarget('missing.md',cwd),undefined);
+ // 쌍점 뒤가 줄 번호뿐인 이름은 스킴으로 보지 않는다.
+ const notes=path.join(cwd,'notes.md');fs.writeFileSync(notes,'');
+ assert.equal(piFileTarget('notes.md:10',cwd),'vscode://file'+pathToFileURL(notes).pathname+':10');
+ assert.equal(piFileTarget('mailto:someone@example.org',cwd),undefined);
  const identity=s=>s, theme=new Proxy({}, {get:(_,key)=>key==='highlightCode'||key==='codeBlockIndent'?undefined:identity});
  setCapabilityOverrides({hyperlinks:true});
  t.after(()=>setCapabilityOverrides({}));

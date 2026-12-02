@@ -29,16 +29,28 @@ converter.addRule('fencedCode',{filter:'pre',replacement:(_,node)=>{
  const fence='`'.repeat(Math.max(3,...[...text.matchAll(/`+/g)].map(m=>m[0].length+1)));
  return `\n\n${fence}${language}\n${text}\n${fence}\n\n`;
 }});
+converter.addRule('fileLink',{filter:node=>node.nodeName==='A'&&node.hasAttribute('data-file-link'),replacement:(content,node)=>content?`[${content}](${node.getAttribute('data-file-link')})`:''});
 const sources=new WeakMap();
+// 로컬 파일을 가리키는 주소: file: 주소, 드라이브 문자로 시작하는 경로, 스킴이 없는 경로(README.md:10처럼 쌍점 뒤가 줄 번호뿐인 것 포함).
+// 문서 안 위치(#…)와 호스트로 시작하는 주소(//…)는 아니다. 서버의 localFileReference(src/pi-file-links.mjs)와 같은 기준이다.
+const isFileLink=href=>!/^(?:#|\/\/|\\\\)/.test(href)&&(/^file:/i.test(href)||/^[a-z]:[\\/]/i.test(href)||!/^[a-z][\w+.-]*:(?!\d+(?::\d+)?$)/i.test(href));
 // interactive:false는 누를 것이 없는 서식이다. 그 자체가 버튼인 곳(관제 화면의 세션 창) 안에 그릴 때 쓴다:
 // 링크는 주소 없이 글만 남고, 코드 블록에 복사 버튼이 없고, 표 영역이 키보드 초점을 받지 않는다.
+// 파일 링크는 주소를 data-file-link에 둔다. 브라우저는 file: 주소를 열지 않으므로 화면이 그 값을 서버에 넘겨 미리보기로 연다.
 export function markdownHTML(source,{baseURL=location.href,interactive=true}={}){
  const fragment=DOMPurify.sanitize(parser.parse(String(source??'').replace(/^\uFEFF/,'')),{
   ALLOWED_TAGS:['p','br','hr','h1','h2','h3','h4','h5','h6','ul','ol','li','blockquote','pre','code','strong','em','del','table','thead','tbody','tr','th','td','a','input'],
   ALLOWED_ATTR:['href','title','class','align','start','type','checked','disabled'],RETURN_DOM_FRAGMENT:true,
+  // 기본 규칙은 file: 주소와 드라이브 경로의 href를 지워 파일 링크를 알아볼 수 없게 한다. 주소 검사는 아래에서 한다:
+  // href를 모두 걷고 http·https·mailto만 다시 달며, 파일 주소는 실행되지 않는 data-file-link로만 옮긴다.
+  ALLOWED_URI_REGEXP:/^/,ALLOW_DATA_ATTR:false,
  });
  for(const a of fragment.querySelectorAll('a')){
-  try{const url=new URL(a.getAttribute('href'),baseURL);if(!interactive||!a.hasAttribute('href')||!['http:','https:','mailto:'].includes(url.protocol))throw 0;a.href=url.href;a.target='_blank';a.rel='noopener noreferrer';}catch{a.removeAttribute('href');}
+  const href=(a.getAttribute('href')||'').trim();a.removeAttribute('href');
+  if(!interactive)continue;
+  if(href&&isFileLink(href)){a.dataset.fileLink=href;a.setAttribute('role','link');a.tabIndex=0;continue;}
+  // 열 수 없는 링크(문서 안 위치, 그 밖의 스킴)는 글만 남긴다.
+  try{if(!/^(?:https?:|mailto:|\/\/)/i.test(href))throw 0;const url=new URL(href,baseURL);if(!['http:','https:','mailto:'].includes(url.protocol))throw 0;a.href=url.href;a.target='_blank';a.rel='noopener noreferrer';}catch{a.replaceWith(...a.childNodes);}
  }
  for(const input of fragment.querySelectorAll('input')){if(input.type!=='checkbox')input.remove();else input.disabled=true;}
  for(const pre of fragment.querySelectorAll('pre')){
@@ -92,7 +104,7 @@ export function selectedMarkdown(selection=getSelection()){
   const cell=start.closest('td,th'),singleCell=cell?.contains(range.endContainer);
   while(ancestor&&ancestor!==body&&!(singleCell&&ancestor===cell)){const wrapper=ancestor.cloneNode(false);wrapper.append(fragment);fragment=wrapper;ancestor=ancestor.parentElement;}
  }
- const box=document.createElement('div');box.append(fragment);box.querySelectorAll('.code-toolbar,button,[data-markdown-copy]').forEach(el=>el.remove());
+ const box=document.createElement('div');box.append(fragment);box.querySelectorAll('.code-toolbar,button,[data-markdown-copy],[data-copy-skip]').forEach(el=>el.remove());
  // A selection of body rows still needs a header separator to be a valid GFM table.
  for(const table of box.querySelectorAll('table'))if(!table.querySelector('th')&&table.rows.length){const columns=table.rows[0].cells.length,head=table.createTHead().insertRow();for(let i=0;i<columns;i++)head.append(document.createElement('th'));}
  return converter.turndown(box);

@@ -77,6 +77,8 @@ export function createThreadReader({
   onSelectTab,
   onToggleCompare,
   onOpenArtifact,
+  onOpenFileLink,
+  onCloseFile,
   onNotice,
 }) {
   let detail = null;
@@ -91,6 +93,7 @@ export function createThreadReader({
   let standaloneFile = null;
   let standaloneRenderedKey = '';
   let standaloneController = null;
+  let standaloneReturnScroll = null;
   let streamTimer = null;
   let renderedSignature = '';
   let toolNodes = new Map();
@@ -100,6 +103,63 @@ export function createThreadReader({
 
   function workerOf(workerId) {
     return (stateRef?.workers || []).find(w => w.id === workerId);
+  }
+
+  // 지시의 응답은 그 실행에서 나온 메시지들이다(participant.responses). 서버가 실행 기록에서 나눠 주고,
+  // 실행 중에는 출력 조각을 마지막 메시지에 붙이다가 메시지가 끝났다는 알림(usage)에서 닫는다.
+  // 위임 작업은 responses가 없고 output 하나가 응답이다.
+  function appendResponseDelta(p, delta, at) {
+    let last = p.responses.at(-1);
+    if (!last?.open) {
+      delta = delta.trimStart();
+      if (!delta) return;
+      last = { text: '', at, open: true };
+      p.responses.push(last);
+    }
+    last.text += delta;
+  }
+
+  function closeResponse(p) {
+    const last = p.responses.at(-1);
+    if (!last?.open) return;
+    delete last.open;
+    last.text = last.text.trimEnd();
+    if (!last.text) p.responses.pop();
+  }
+
+  function responseParts(p) {
+    if (p.responses?.length) return p.responses;
+    return p.output ? [{ text: p.output }] : [];
+  }
+
+  function syncResponseParts(container, p) {
+    const parts = responseParts(p);
+    if (!parts.length) {
+      container.classList.remove('multi');
+      container.innerHTML = p.error ? '' : `<p class="muted">${live.has(p.status) ? '응답을 기다리는 중입니다.' : '기록된 응답이 없습니다.'}</p>`;
+      return;
+    }
+    container.querySelector(':scope > .muted')?.remove();
+    container.classList.toggle('multi', parts.length > 1);
+    parts.forEach((part, index) => {
+      let node = container.children[index];
+      if (!node) {
+        node = document.createElement('section');
+        node.className = 'response-part';
+        node.innerHTML = '<time class="response-part-time" data-copy-skip=""></time><div></div>';
+        container.append(node);
+      }
+      setText(node.firstElementChild, whenClock(part.at));
+      setMarkdown(node.lastElementChild, part.text);
+    });
+    while (container.children.length > parts.length) container.lastElementChild.remove();
+  }
+
+  // 응답이 여럿이면 마지막 응답의 머리부터 보인다. 마지막이 짧으면 브라우저가 맨 아래에 맞춰 앞 응답의 끝이 함께 보인다.
+  function showLatestResponse() {
+    const parts = bodyEl.querySelectorAll('.run-output-stream > .response-part');
+    if (parts.length < 2) return;
+    bodyEl.scrollTop += parts[parts.length - 1].getBoundingClientRect().top - bodyEl.getBoundingClientRect().top - 16;
   }
 
   function providerLabel(id) {
@@ -225,6 +285,45 @@ export function createThreadReader({
   pinnedCloseEl.onclick = () => { void setPinned(null); };
   pinnedRefreshEl.onclick = () => { if (pinnedArtifact) void setPinned(pinnedArtifact, { force: true, notifyServer: true }); };
   pinnedCopyPathEl.onclick = () => { if (pinnedArtifact) void copyText(pinnedArtifact.path || pinnedArtifact.name || '', '파일 경로를 복사했습니다.'); };
+
+  function openStandalone(artifact) {
+    if (!standaloneFile) standaloneReturnScroll = bodyEl.scrollTop;
+    standaloneFile = artifact;
+    renderedSignature = '';
+    renderHeader();
+    renderBody();
+    bodyEl.scrollTop = 0;
+  }
+
+  // 응답이나 문서에 걸린 파일 링크. 옆 미리보기 열이 있는 폭이면 거기에, 아니면 이 보기 자리에 연다.
+  // 문서 미리보기 안의 링크는 그 문서가 있는 폴더를 기준으로 푼다.
+  async function openFileLink(anchor) {
+    const inDocument = anchor.closest('.markdown-preview');
+    const source = !inDocument ? null : pinnedContentEl.contains(anchor) ? pinnedArtifact : standaloneFile || inlineArtifact;
+    const projectId = source?.projectId || activeParticipant()?.projectId || detail?.thread?.projectId;
+    try {
+      if (!projectId) throw new Error('이 링크가 속한 프로젝트를 알 수 없습니다.');
+      const opened = await onOpenFileLink?.({ projectId, link: anchor.dataset.fileLink, ...(source?.path ? { from: source.path } : {}) });
+      if (!opened?.id) throw new Error('이 파일은 미리보기로 열 수 없습니다.');
+      if (matchMedia('(min-width: 1600px)').matches) await setPinned(opened, { notifyServer: false });
+      else openStandalone(opened);
+    } catch (err) {
+      onNotice?.(err.message, true);
+    }
+  }
+
+  for (const root of [bodyEl, pinnedContentEl]) {
+    const activate = event => {
+      const anchor = event.target.closest?.('a[data-file-link]');
+      if (!anchor) return;
+      // 링크의 글을 끌어서 고른 것은 누른 것이 아니다.
+      if (event.type === 'keydown' ? event.key !== 'Enter' : !getSelection().isCollapsed) return;
+      event.preventDefault();
+      void openFileLink(anchor);
+    };
+    root.addEventListener('click', activate);
+    root.addEventListener('keydown', activate);
+  }
 
   participantChipsEl.addEventListener('click', event => {
     const btn = event.target.closest('.p-chip[data-participant-id]');
@@ -575,11 +674,7 @@ export function createThreadReader({
     const content = document.createElement('div');
     content.className = 'run-output-stream';
     activeProseEl = content;
-    if (p.output) {
-      setMarkdown(content, p.output);
-    } else if (!p.error) {
-      content.innerHTML = `<p class="muted">${live.has(p.status) ? '응답을 기다리는 중입니다.' : '기록된 응답이 없습니다.'}</p>`;
-    }
+    syncResponseParts(content, p);
     article.append(toolbar, content);
     bodyEl.replaceChildren(article);
   }
@@ -828,6 +923,7 @@ export function createThreadReader({
           <a class="copy-btn inline-external-link" target="_blank" rel="noopener">새 창</a>
           <button type="button" class="copy-btn inline-refresh-btn">새로고침</button>
           <button type="button" class="copy-btn inline-copy-path-btn">경로 복사</button>
+          <button type="button" class="copy-btn file-close-btn">닫기</button>
         </div>
       </div>
       <div class="preview-box" id="preview"></div>
@@ -835,6 +931,10 @@ export function createThreadReader({
     const href = safeURL(artifact.url);
     const extLink = shell.querySelector('.inline-external-link');
     if (href) extLink.href = href;
+    // 돌아갈 지시가 있을 때만 닫을 수 있다.
+    const closeBtn = shell.querySelector('.file-close-btn');
+    closeBtn.hidden = !detail?.thread;
+    closeBtn.onclick = () => onCloseFile?.();
     shell.querySelector('.pin-preview-btn').onclick = () => { void setPinned(artifact, { force: false, notifyServer: false }); };
     shell.querySelector('.inline-refresh-btn').onclick = async () => {
       const refreshed = await openAndSyncArtifact(standaloneFile);
@@ -879,7 +979,10 @@ export function createThreadReader({
       if (stateRef?.tab === 'tools') renderToolsBody();
       else if (stateRef?.tab === 'artifacts') renderArtifactsBody();
       else if (stateRef?.tab === 'conversation') renderConversationBody();
-      else renderResponseBody();
+      else {
+        renderResponseBody();
+        showLatestResponse();
+      }
       return;
     }
 
@@ -909,7 +1012,7 @@ export function createThreadReader({
           banner.remove();
         }
         if (activeProseEl && p.output && !streamTimer) {
-          setMarkdown(activeProseEl, p.output);
+          syncResponseParts(activeProseEl, p);
         }
       }
     } else if (stateRef?.tab === 'tools' && p) {
@@ -944,7 +1047,7 @@ export function createThreadReader({
     } else {
       const p = activeParticipant();
       if (p && activeProseEl && p.output) {
-        setMarkdown(activeProseEl, p.output);
+        syncResponseParts(activeProseEl, p);
       }
     }
     if (atBottom) bodyEl.scrollTop = bodyEl.scrollHeight;
@@ -953,6 +1056,7 @@ export function createThreadReader({
   return {
     setDetail(nextDetail, state) {
       standaloneFile = null;
+      standaloneReturnScroll = null;
       standaloneController?.abort();
       const prevThreadId = detail?.thread?.id;
       detail = nextDetail;
@@ -964,20 +1068,20 @@ export function createThreadReader({
         convVisibleCount = CONV_STEP;
       }
       // 같은 지시를 다시 불러온 경우에도 서버에서 새로 읽은 전문·도구·메시지를 즉시 반영한다.
+      const shown = renderedSignature, readingAt = bodyEl.scrollTop;
       renderedSignature = '';
       if (nextDetail) {
         readerEl.dataset.loadedKey = nextDetail.requestedId || nextDetail.thread?.id || '';
       }
       renderHeader();
       renderBody();
+      // 보던 화면(같은 지시·참여자·탭)을 다시 읽은 것이면 읽던 자리를 지킨다.
+      if (shown && shown === renderedSignature) bodyEl.scrollTop = readingAt;
     },
 
     showStandaloneFile(artifact, state) {
       stateRef = state;
-      standaloneFile = artifact;
-      renderedSignature = '';
-      renderHeader();
-      renderBody();
+      openStandalone(artifact);
     },
 
     isShowingStandaloneFile() {
@@ -996,6 +1100,9 @@ export function createThreadReader({
       renderedSignature = '';
       renderHeader();
       renderBody();
+      // 파일을 열기 전에 읽던 자리로 돌아간다.
+      if (standaloneReturnScroll !== null) bodyEl.scrollTop = standaloneReturnScroll;
+      standaloneReturnScroll = null;
     },
 
     flush() {
@@ -1008,13 +1115,23 @@ export function createThreadReader({
       renderBody();
     },
 
-    appendOutput(workerId, runId, delta, { final = false, fullText = null, seq = null } = {}) {
+    appendOutput(workerId, runId, delta, { final = false, fullText = null, seq = null, at = null } = {}) {
       if (detailSeq !== null && typeof seq === 'number' && seq <= detailSeq) return false;
       if (!detail?.participants?.length) return false;
       const targets = detail.participants.filter(p => p.workerId === workerId && (!runId || !p.runId || p.runId === runId));
       if (!targets.length) return false;
       for (const p of targets) {
-        if (fullText !== null) p.output = String(fullText);
+        if (Array.isArray(p.responses)) {
+          if (final) {
+            // 끝날 때 오는 글은 마지막 메시지 하나다. 이미 받은 메시지들을 그것으로 덮지 않고, 흘러나오지 않은 글일 때만 덧붙인다.
+            closeResponse(p);
+            const text = String(fullText ?? '').trim();
+            if (text && p.responses.at(-1)?.text !== text) p.responses.push({ text, at });
+          } else {
+            appendResponseDelta(p, String(delta || ''), at);
+          }
+          p.output = p.responses.map(part => part.text).join('\n\n');
+        } else if (fullText !== null) p.output = String(fullText);
         else p.output = (p.output || '') + String(delta || '');
       }
       if (final) {
@@ -1025,6 +1142,14 @@ export function createThreadReader({
         streamTimer = setTimeout(flushStream, 200);
       }
       return true;
+    },
+
+    // 어시스턴트 메시지 하나가 끝났다. 다음 출력은 새 응답으로 시작한다.
+    endResponse(workerId, runId, seq = null) {
+      if (detailSeq !== null && typeof seq === 'number' && seq <= detailSeq) return;
+      for (const p of detail?.participants || []) {
+        if (p.workerId === workerId && (!runId || !p.runId || p.runId === runId) && Array.isArray(p.responses)) closeResponse(p);
+      }
     },
 
     appendToolEvent(event) {

@@ -15,7 +15,8 @@ const launchable = /\.(exe|com|msi|msp|msix|scr|pif|lnk|url|hta|cpl|msc|reg|vbs|
 // Windows Terminal hands file: links to ShellExecute, which reads each %XX as one ANSI byte, so non-ASCII names must stay unescaped.
 const shellFileURL = file => pathToFileURL(file).href.replace(/(?:%[89a-f][\da-f])+/gi, bytes => decodeURIComponent(bytes));
 
-export function piFileTarget(value, cwd, {literal = false} = {}) {
+// 링크 주소나 인라인 코드가 가리키는 로컬 경로와 줄 위치. 그 파일이 있는지는 보지 않는다.
+export function localFileReference(value, cwd, {literal = false} = {}) {
  if (!value || !cwd || /[\x00-\x1f\x7f]/.test(value)) return;
  let name = value, position = '';
  try {
@@ -28,7 +29,8 @@ export function piFileTarget(value, cwd, {literal = false} = {}) {
     const line = /^#L(\d+)(?:C(\d+))?$/i.exec(url.hash);
     if (line) position = ':' + line[1] + (line[2] ? ':' + line[2] : '');
    } else {
-    if (/^[a-z][\w+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) return;
+    // 쌍점 뒤가 줄 번호뿐이면(README.md:10) 스킴이 아니라 파일 이름이다.
+    if (/^[a-z][\w+.-]*:(?!\d+(?::\d+)?$)/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) return;
     const [pathname, fragment] = value.split('#', 2);
     name = decodeURIComponent(pathname);
     const line = /^L(\d+)(?:C(\d+))?$/i.exec(fragment || '');
@@ -40,7 +42,15 @@ export function piFileTarget(value, cwd, {literal = false} = {}) {
   const location = /:(\d+)(?::(\d+))?$/.exec(name);
   if (location) { position = location[0]; name = name.slice(0, location.index); }
   if (process.platform === 'win32' && name.replace(/^[a-z]:[\\/]/i, '').includes(':')) return;
-  const absolute = path.resolve(cwd, name);
+  return {file: path.resolve(cwd, name), position};
+ } catch { return; }
+}
+
+export function piFileTarget(value, cwd, options) {
+ const reference = localFileReference(value, cwd, options);
+ if (!reference) return;
+ const {file: absolute, position} = reference;
+ try {
   const stat = fs.statSync(absolute, {throwIfNoEntry:false});
   if (!stat) return;
   if (stat.isDirectory()) return shellFileURL(absolute);

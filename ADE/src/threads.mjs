@@ -378,14 +378,16 @@ export function conversationLibrary(runtime,db){
    const mappedConversation=conversationRow?mapConversation(conversationRow,projects,workers):null;
    const conversation=mappedConversation?{key:mappedConversation.key,sessionId:mappedConversation.sessionId,title:mappedConversation.title,projectId:mappedConversation.projectId,startedAt:mappedConversation.started?new Date(mappedConversation.started).toISOString():null,updatedAt:mappedConversation.updated?new Date(mappedConversation.updated).toISOString():null}:null;
    const enrich=item=>{
-    const session=db.getRun(item.id)||{},record=db.runRecord(item.runId),worker=workers.find(w=>w.id===item.workerId);
+    const session=db.getRun(item.id)||{},record=db.runRecord(item.runId,{responses:!item.taskId}),worker=workers.find(w=>w.id===item.workerId);
     const isLiveRun=Boolean(live.has(item.status)&&worker?.runId&&worker.runId===item.runId&&typeof worker.output==='string');
     const task=item.taskId?getTask(item.taskId):undefined;
     if(Array.isArray(task?.runIds))for(const rid of task.runIds)if(rid)runIdSet.add(rid);
     const instruction=item.taskId?(task?.instruction!==undefined&&task?.instruction!==null?String(task.instruction):record.instruction):String(record.instruction||item.title||'');
     const savedOutput=item.taskId&&task?.output!==undefined&&task?.output!==null?String(task.output):(record.hasOutput?record.output:String(session.lastResponse??''));
-    const output=isLiveRun?worker.output:savedOutput;
-    return {...item,attention:session.attention||task?.attention||'normal',tokens:session.tokens||0,summary:session.summary??null,...(session.route?{route:session.route}:{}),...(session.consultation?{consultation:session.consultation}:{}),...(task?.triad||session.triad?{triad:task?.triad||session.triad}:{}),instruction,output,files:Array.isArray(task?.files)?task.files:[],interventions:Array.isArray(task?.interventions)?task.interventions:[],toolCount:record.toolCount,events:record.events,eventsTruncated:record.truncated};
+    // 지시의 응답은 그 실행에서 나온 메시지 전부다(도구 사이의 글, 위임 결과가 도착한 뒤의 후속 답). 위임 작업의 응답은 디렉터에게 돌려준 결과 하나다.
+    const responses=item.taskId?undefined:record.responses;
+    const output=responses?.length?responses.map(part=>part.text).join('\n\n'):isLiveRun?worker.output:savedOutput;
+    return {...item,attention:session.attention||task?.attention||'normal',tokens:session.tokens||0,summary:session.summary??null,...(session.route?{route:session.route}:{}),...(session.consultation?{consultation:session.consultation}:{}),...(task?.triad||session.triad?{triad:task?.triad||session.triad}:{}),instruction,output,...(responses?{responses}:{}),files:Array.isArray(task?.files)?task.files:[],interventions:Array.isArray(task?.interventions)?task.interventions:[],toolCount:record.toolCount,events:record.events,eventsTruncated:record.truncated};
    };
    const rawParticipants=thread.kind==='conversation'?thread.children.map(child=>({...child,role:child.kind==='opinion'?'opinion':'task'})):[{...thread,role:thread.kind==='instruction'?'director':thread.kind==='opinion'?'opinion':'task'},...thread.children.map(child=>({...child,role:child.kind==='opinion'?'opinion':'task'}))];
    // 본문과 결과물은 여기까지 한 번에(await 없이) 읽는다. 이때의 이벤트 번호를 함께 돌려줘 화면이 그 뒤에 온 이벤트만 덧붙이게 한다.

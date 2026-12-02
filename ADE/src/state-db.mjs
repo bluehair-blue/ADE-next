@@ -377,26 +377,43 @@ export class StateDb{
  }
  latestRunOf(conversationId){return this.sql("SELECT id FROM runs WHERE conversation_id=? AND kind='instruction' ORDER BY started_at DESC LIMIT 1").get(conversationId)?.id;}
  linkedConversationIds(){return new Set(this.sql("SELECT DISTINCT conversation_id FROM runs WHERE kind='instruction' AND conversation_id IS NOT NULL").all().map(row=>row.conversation_id));}
- runRecord(runId,{limit=300}={}){
-  if(!runId)return {instruction:'',output:'',hasOutput:false,toolCount:0,events:[],truncated:false};
-  let instruction='',finishedText=null,failedText=null,streamed='',hasStream=false;
+ // 실행 중에 흘러나온 출력(최근 250,000자)과, 그것을 어시스턴트 메시지 단위로 나눈 응답들.
+ // 메시지가 끝날 때마다 usage가 오므로 그 자리가 경계다. 끝에 usage가 없는 마지막 조각은 아직 쓰는 중이다(open).
+ runStream(runId){
+  const parts=[];let part=null,closed=false,chars=0,clipped=false;
+  for(const {type,payload_json:raw} of this.sql("SELECT type,payload_json FROM events WHERE run_id=? AND type IN ('output','usage') ORDER BY seq DESC").iterate(runId)){
+   if(type==='usage'){part=null;closed=true;continue;}
+   try{const e=JSON.parse(raw),delta=String(e.delta??e.text??'');if(!part)parts.push(part={chunks:[],closed});part.chunks.push(delta);part.at=e.at;chars+=delta.length;}catch{}
+   if(chars>=250000){clipped=true;break;}
+  }
+  const texts=parts.reverse().map(item=>({...item,text:item.chunks.reverse().join('')}));
+  const responses=texts.map(({text,at,closed},index)=>({...(closed?{text:text.trim(),at}:{text:text.trimStart(),at,open:true}),cut:clipped&&index===0})).filter(item=>item.text);
+  // 상한에 걸려 앞이 잘린 조각은 온전한 조각이 따로 있으면 응답으로 내지 않는다.
+  if(responses.length>1&&responses[0].cut)responses.shift();
+  for(const item of responses)delete item.cut;
+  return {found:parts.length>0,text:texts.map(item=>item.text).join('').slice(-250000),responses,clipped};
+ }
+ // responses: 응답을 메시지 단위로도 돌려준다. 끝날 때 오는 글(run_finished의 text)은 마지막 메시지 하나뿐이다.
+ runRecord(runId,{limit=300,responses=false}={}){
+  if(!runId)return {instruction:'',output:'',hasOutput:false,responses:[],toolCount:0,events:[],truncated:false};
+  let instruction='',finishedText=null,failedText=null,endedAt;
   const firstMsg=this.sql("SELECT payload_json FROM events WHERE run_id=? AND type='user_message' ORDER BY seq ASC LIMIT 1").get(runId);
   if(firstMsg){try{const e=JSON.parse(firstMsg.payload_json);instruction=String(e.text??e.message??'');}catch{}}
   for(const {payload_json:raw} of this.sql("SELECT payload_json FROM events WHERE run_id=? AND type IN ('run_finished','run_failed') ORDER BY seq DESC LIMIT 4").all(runId).reverse()){
-   try{const e=JSON.parse(raw);if(e.type==='run_finished'&&typeof e.text==='string')finishedText=e.text;else if(e.type==='run_failed'&&typeof e.text==='string')failedText=e.text;}catch{}
+   try{const e=JSON.parse(raw);endedAt=e.at;if(e.type==='run_finished'&&typeof e.text==='string')finishedText=e.text;else if(e.type==='run_failed'&&typeof e.text==='string')failedText=e.text;}catch{}
   }
-  if(finishedText===null&&failedText===null){
-   const chunks=[];let chars=0;
-   for(const {payload_json:raw} of this.sql("SELECT payload_json FROM events WHERE run_id=? AND type='output' ORDER BY seq DESC LIMIT 4000").iterate(runId)){
-    try{const e=JSON.parse(raw),part=String(e.delta??e.text??'');hasStream=true;chunks.push(part);chars+=part.length;if(chars>=250000)break;}catch{}
-   }
-   if(chunks.length)streamed=chunks.reverse().join('').slice(-250000);
+  const stream=responses||finishedText===null&&failedText===null?this.runStream(runId):{found:false,text:'',responses:[]};
+  if(responses&&(finishedText??failedText)!==null){
+   const last=stream.responses.at(-1),final=(finishedText??failedText).trim();
+   if(last?.open){delete last.open;last.text=last.text.trimEnd();}
+   // 흘러나오지 않고 끝에만 실린 글(명령 차단 안내처럼 델타 없이 닫힌 메시지)도 응답이다.
+   if(final&&!(last&&(last.text===final||stream.clipped&&final.endsWith(last.text))))stream.responses.push({text:final,at:endedAt});
   }
   const toolCount=this.sql("SELECT count(*) AS n FROM events WHERE run_id=? AND type='tool_start'").get(runId)?.n||0;
   const rows=this.sql(`SELECT payload_json FROM events WHERE run_id=? AND type NOT IN (${quietRunEventsSql}) ORDER BY seq DESC LIMIT ?`).all(runId,limit+1);
   const truncated=rows.length>limit,events=rows.slice(0,limit).reverse().flatMap(({payload_json:raw})=>{try{return [JSON.parse(raw)];}catch{return [];}});
-  const hasOutput=finishedText!==null||failedText!==null||hasStream;
-  return {instruction,output:finishedText??failedText??streamed,hasOutput,toolCount,events,truncated};
+  const hasOutput=finishedText!==null||failedText!==null||stream.found;
+  return {instruction,output:finishedText??failedText??stream.text,hasOutput,responses:responses?stream.responses:[],toolCount,events,truncated};
  }
  artifactsOf(runIds){if(!runIds.length)return [];const marks=runIds.map(()=>'?').join(',');return this.db.prepare(`SELECT body_json FROM artifacts WHERE run_id IN (${marks}) ORDER BY updated_at DESC`).all(...runIds).map(row=>JSON.parse(row.body_json));}
  artifactCounts({projectId,runIds}={}){

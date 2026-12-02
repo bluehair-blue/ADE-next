@@ -128,8 +128,9 @@ function syncUrl({ push = false } = {}) {
   else history.replaceState(null, '', url);
 }
 
-async function openArtifactOnServer(projectId, filePath) {
-  const result = await postJson('/api/artifact/open', { projectId, path: filePath });
+// target: 프로젝트 안의 경로({ projectId, path })나 응답·문서에 걸린 파일 링크({ projectId, link, from }).
+async function openFileOnServer(target) {
+  const result = await postJson('/api/artifact/open', target);
   const added = result?.artifact || result;
   if (added?.id) {
     const idx = state.artifacts.findIndex(a => a.id === added.id);
@@ -137,6 +138,15 @@ async function openArtifactOnServer(projectId, filePath) {
     else state.artifacts.push(added);
   }
   return added;
+}
+
+const openArtifactOnServer = (projectId, filePath) => openFileOnServer({ projectId, path: filePath });
+
+// 파일 보기를 닫고 보던 지시로 돌아간다. 그사이 놓친 것이 있으면 지시를 다시 읽는다.
+function closeFileView() {
+  if (!reader.isShowingStandaloneFile() || !state.selectedId) return;
+  if (reader.currentThreadId() === state.selectedId && !detailStale) reader.closeStandaloneFile(state);
+  else void selectThread(state.selectedId, { manual: false, pushUrl: false });
 }
 
 const reader = createThreadReader({
@@ -177,6 +187,8 @@ const reader = createThreadReader({
     renderAll();
   },
   onOpenArtifact: openArtifactOnServer,
+  onOpenFileLink: openFileOnServer,
+  onCloseFile: closeFileView,
   onNotice: notice,
 });
 
@@ -354,7 +366,11 @@ function applyEventToReader(event) {
     return;
   }
   if (event.type === 'output') {
-    reader.appendOutput(event.workerId, event.runId, event.delta ?? event.text ?? '', { seq: event.seq });
+    reader.appendOutput(event.workerId, event.runId, event.delta ?? event.text ?? '', { seq: event.seq, at: event.at });
+    return;
+  }
+  if (event.type === 'usage') {
+    reader.endResponse(event.workerId, event.runId, event.seq);
     return;
   }
   if (['tool_start', 'tool_end', 'tool_error'].includes(event.type)) {
@@ -363,7 +379,7 @@ function applyEventToReader(event) {
   }
   if (['run_finished', 'run_failed', 'cancelled'].includes(event.type)) {
     if (typeof event.text === 'string') {
-      reader.appendOutput(event.workerId, event.runId, '', { final: true, fullText: event.text, seq: event.seq });
+      reader.appendOutput(event.workerId, event.runId, '', { final: true, fullText: event.text, seq: event.seq, at: event.at });
     }
     return;
   }
@@ -704,7 +720,7 @@ function applyEvent(event) {
   if (event.seq && event.seq <= lastSeq) return;
   if (event.seq) lastSeq = Math.max(lastSeq, Number(event.seq));
 
-  if (detailInFlight && ['session', 'output', 'tool_start', 'tool_end', 'tool_error', 'run_finished', 'run_failed', 'cancelled', 'progress', 'artifact'].includes(event.type)) {
+  if (detailInFlight && ['session', 'output', 'usage', 'tool_start', 'tool_end', 'tool_error', 'run_finished', 'run_failed', 'cancelled', 'progress', 'artifact'].includes(event.type)) {
     if (pendingDetailEvents.length < 5000) pendingDetailEvents.push(event);
   }
 
@@ -717,7 +733,12 @@ function applyEvent(event) {
   }
 
   if (event.type === 'output') {
-    reader.appendOutput(event.workerId, event.runId, event.delta ?? event.text ?? '', { seq: event.seq });
+    reader.appendOutput(event.workerId, event.runId, event.delta ?? event.text ?? '', { seq: event.seq, at: event.at });
+    return;
+  }
+
+  if (event.type === 'usage') {
+    reader.endResponse(event.workerId, event.runId, event.seq);
     return;
   }
 
@@ -735,7 +756,7 @@ function applyEvent(event) {
   if (['run_finished', 'run_failed', 'cancelled'].includes(event.type)) {
     if (event.workerId && event.runId) state.activities.delete(`${event.workerId}\0${event.runId}`);
     if (typeof event.text === 'string') {
-      reader.appendOutput(event.workerId, event.runId, '', { final: true, fullText: event.text, seq: event.seq });
+      reader.appendOutput(event.workerId, event.runId, '', { final: true, fullText: event.text, seq: event.seq, at: event.at });
     }
     scheduleRender();
     return;
@@ -901,12 +922,8 @@ for (const btn of $$('[data-mode]')) {
     state.mode = nextMode;
     if (nextMode === 'files') {
       void loadFiles();
-    } else if (reader.isShowingStandaloneFile()) {
-      if (state.selectedId && reader.currentThreadId() === state.selectedId && !detailStale) {
-        reader.closeStandaloneFile(state);
-      } else if (state.selectedId) {
-        void selectThread(state.selectedId, { manual: false, pushUrl: false });
-      }
+    } else {
+      closeFileView();
     }
     renderAll();
   };

@@ -199,6 +199,35 @@ test('thread detail shows, for each delegated participant, the route its run was
  s.finish(served,'조사 결과');s.finish(handed,'정리 결과');await pending;
  const detail=await (await fetch(s.app.url+'/api/threads/'+encodeURIComponent('run:'+main.id+':director-1'))).json();
  assert.deepEqual(detail.participants.map(participant=>[participant.role,participant.title,participant.route??null]),[['director','둘에게 맡겨 줘.',null],['task','조사','AGY 구독 · gemini-default-medium'],['task','정리','AGY 한도 소진 · 기존 연결 사용 → GEMINI 연결']]);
+ // 메시지 단위 응답은 지시에만 싣는다. 위임 작업의 응답은 돌려준 결과 하나다.
+ assert.deepEqual(detail.participants.map(participant=>Array.isArray(participant.responses)),[true,false,false]);
+});
+
+test('thread detail gives every message the director wrote in a run, not only the last one',async t=>{
+ const s=await server(t);t.after(async()=>{await s.app.close().catch(()=>{});fs.rmSync(s.root,{recursive:true,force:true});});
+ const main=await s.app.team.main(s.projectId,'gpt');
+ const event=(runId,type,data={})=>s.app.store.event(type,{workerId:main.id,projectId:s.projectId,runId,...data});
+ const director=async runId=>(await (await fetch(s.app.url+'/api/threads/'+encodeURIComponent('run:'+main.id+':'+runId))).json()).participants[0];
+ const shape=participant=>participant.responses.map(response=>[response.text,!!response.open]);
+ event('r-many','run_started');event('r-many','user_message',{text:'고치고 검토까지 받아 줘.'});
+ // 글 없이 도구만 부른 메시지는 응답이 아니다. AGY는 둘째 메시지부터 앞에 공백을 붙여 보낸다.
+ event('r-many','usage');
+ event('r-many','output',{delta:'먼저 '});event('r-many','output',{delta:'읽겠습니다.'});event('r-many','usage');
+ event('r-many','output',{delta:' 최종 보고입니다.\n'});event('r-many','usage');
+ event('r-many','output',{delta:' 도착한 검토를 '});
+ assert.deepEqual(shape(await director('r-many')),[['먼저 읽겠습니다.',false],['최종 보고입니다.',false],['도착한 검토를 ',true]]);
+ event('r-many','output',{delta:'반영했습니다.'});event('r-many','usage');event('r-many','run_finished',{text:'도착한 검토를 반영했습니다.'});
+ const done=await director('r-many');
+ assert.deepEqual(shape(done),[['먼저 읽겠습니다.',false],['최종 보고입니다.',false],['도착한 검토를 반영했습니다.',false]]);
+ assert.equal(done.output,'먼저 읽겠습니다.\n\n최종 보고입니다.\n\n도착한 검토를 반영했습니다.');
+ assert.ok(done.responses.every(response=>Number.isFinite(Date.parse(response.at))));
+ // 흘러나오지 않고 끝에만 실린 글(명령 차단 안내)은 앞 메시지 뒤에 붙는다.
+ event('r-blocked','run_started');event('r-blocked','user_message',{text:'지워 줘.'});
+ event('r-blocked','output',{delta:'확인하겠습니다.'});event('r-blocked','usage');event('r-blocked','run_finished',{text:'명령이 차단되었습니다.'});
+ assert.deepEqual(shape(await director('r-blocked')),[['확인하겠습니다.',false],['명령이 차단되었습니다.',false]]);
+ // 출력 기록이 없는 실행은 끝에 실린 글 하나가 응답이다.
+ event('r-plain','run_started');event('r-plain','user_message',{text:'한 줄로.'});event('r-plain','run_finished',{text:'네.'});
+ assert.deepEqual(shape(await director('r-plain')),[['네.',false]]);
 });
 
 test('the server streams every session change in order and keeps sessions across a restart',async t=>{
