@@ -16,13 +16,15 @@ function tempDir(t) {
 }
 
 // 최소한의 Agent 인터페이스 목업 (runWithLifecycle, processEvents, state, runPromptMessages, runContinuation).
-function createMockSession({ provider = 'google-vertex', modelId = 'gemini-4-neon', thinkingLevel = 'high' } = {}) {
+function createMockSession({ provider = 'google-vertex', modelId = 'gemini-4-neon', thinkingLevel = 'high', contextWindow = 1_048_576 } = {}) {
   const events = [];
   const nativeCalls = [];
+  const sessionListeners = new Set();
+  const appendedUsage = [];
   const listeners = new Set([async e => events.push(e)]);
   const agent = {
     state: {
-      model: { provider, id: modelId, api: 'google-vertex' },
+      model: { provider, id: modelId, api: 'google-vertex', contextWindow },
       thinkingLevel,
       messages: [],
       isStreaming: false,
@@ -50,7 +52,15 @@ function createMockSession({ provider = 'google-vertex', modelId = 'gemini-4-neo
       this.state.messages.push({ role: 'assistant', content: [{ type: 'text', text: 'PI_CONTINUATION_REPLY' }], stopReason: 'stop' });
     },
   };
-  return { session: { agent }, events, nativeCalls };
+  const session = {
+    agent,
+    subscribe(fn) { sessionListeners.add(fn); return () => sessionListeners.delete(fn); },
+    emitSessionEvent(event) { for (const fn of sessionListeners) fn(event); },
+    sessionManager: {
+      appendUsage(kind, prov, model, usage) { appendedUsage.push({ kind, provider: prov, model, usage }); },
+    },
+  };
+  return { session, events, nativeCalls, appendedUsage };
 }
 
 test('evaluateAcpPermission blocks irreversible commands via command-guard and auto-approves safe actions', () => {
@@ -410,4 +420,191 @@ test('createAdeToolBridge exposes non-native ADE tools over localhost HTTP and e
   } finally {
     await bridge.close();
   }
+});
+
+test('installAgyMain normalizes huge multi-call usage, preserves raw turn totals, and reports trailing usage on tool-only turns', async t => {
+  const runtimeDir = tempDir(t);
+  const { session, appendedUsage } = createMockSession();
+  const trailingUsages = [];
+  let mode = 'multi-tool';
+  const clientFactory = ({ onUpdate }) => ({
+    get running() { return true; },
+    async prompt() {
+      if (mode === 'multi-tool') {
+        onUpdate({ sessionUpdate: 'usage_update', used: 34_449, size: 1_048_576 });
+        onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '완료' } });
+        return { stopReason: 'end_turn', usage: { inputTokens: 700_000, outputTokens: 2_500, cachedReadTokens: 22_000_000, totalTokens: 22_702_500 } };
+      }
+      if (mode === 'no-update') {
+        // usage_update가 없어도 같은 AGY 세션의 마지막 contextTokens(34_449)를 이어 쓴다.
+        onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '이어서 완료' } });
+        return { stopReason: 'end_turn', usage: { inputTokens: 100_000, outputTokens: 500, cachedReadTokens: 1_500_000, totalTokens: 1_600_500 } };
+      }
+      // 도구 호출 직후 글 없이 끝나는 턴
+      onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '실행합니다.' } });
+      onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'tc-trail', name: 'run_command', args: { CommandLine: 'dir' }, status: 'in_progress' });
+      onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-trail', name: 'run_command', status: 'completed', rawOutput: 'ok' });
+      return { stopReason: 'end_turn', usage: { inputTokens: 500, outputTokens: 80, cachedReadTokens: 30_000, totalTokens: 30_580 } };
+    },
+    close() {},
+  });
+
+  const agyMain = installAgyMain({
+    session,
+    runtimeDir,
+    cwd: runtimeDir,
+    enabled: true,
+    exe: () => 'agy.exe',
+    getTools: () => [],
+    onTrailingUsage: info => trailingUsages.push(info),
+    clientFactory,
+    bridgeFactory: async () => ({ mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, close: async () => {} }),
+    refreshUsage: () => null,
+  });
+
+  // 1) 다중 도구 호출 턴: Pi usage는 34,449 이내로 정규화되고, 원본은 rawUsageOf에, 차분은 appendUsage에 남는다.
+  await session.agent.runPromptMessages([{ role: 'user', content: '지시 1', timestamp: 1 }]);
+  const msg1 = session.agent.state.messages.at(-1);
+  assert.equal(msg1.usage.totalTokens, 34_449);
+  assert.ok(msg1.usage.input + msg1.usage.cacheRead <= 34_449);
+  assert.equal(agyMain.rawUsageOf(msg1).cacheRead, 22_000_000);
+  assert.equal(appendedUsage.length, 1);
+  assert.equal(appendedUsage[0].kind, 'cli_turn_excess');
+  assert.equal(msg1.usage.cacheRead + appendedUsage[0].usage.cacheRead, 22_000_000);
+
+  // 2) usage_update 없는 후속 턴: 세션에 기억된 lastKnownContextTokens로 정규화한다.
+  mode = 'no-update';
+  await session.agent.runPromptMessages([{ role: 'user', content: '지시 2', timestamp: 2 }]);
+  const msg2 = session.agent.state.messages.at(-1);
+  assert.equal(msg2.usage.totalTokens, 34_449);
+  assert.ok(msg2.usage.input + msg2.usage.cacheRead <= 34_449);
+
+  // 3) 도구 직후 글 없이 끝나는 턴: last.usage에는 totalTokens만 두고(이중 집계 방지), onTrailingUsage와 cli_turn_usage에 전체 턴 사용량이 기록된다.
+  mode = 'tool-only';
+  await session.agent.runPromptMessages([{ role: 'user', content: '지시 3', timestamp: 3 }]);
+  const msg3 = session.agent.state.messages.at(-1);
+  assert.equal(msg3.usage.input, 0);
+  assert.equal(msg3.usage.cacheRead, 0);
+  assert.equal(msg3.usage.totalTokens, 34_449);
+  assert.equal(trailingUsages.length, 1);
+  assert.equal(trailingUsages[0].usage.cacheRead, 30_000);
+  assert.equal(appendedUsage.at(-1).kind, 'cli_turn_usage');
+  assert.equal(appendedUsage.at(-1).usage.cacheRead, 30_000);
+
+  await agyMain.dispose();
+});
+
+test('installAgyMain avoids forced resets on native fallback re-entry, resets on completed compaction/tree/diverged context, and defers reset during an active turn', async t => {
+  const runtimeDir = tempDir(t);
+  const { session } = createMockSession();
+  let clock = 1_794_400_000_000;
+  let clientCreations = 0;
+  let clientCloses = 0;
+  const receivedPrompts = [];
+
+  const clientFactory = ({ onUpdate }) => {
+    clientCreations++;
+    let alive = true;
+    return {
+      get running() { return alive; },
+      async prompt({ promptBlocks }) {
+        receivedPrompts.push(promptBlocks.map(b => b.text).join('\n'));
+        onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'AGY_' + receivedPrompts.length } });
+        return { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } };
+      },
+      close() { alive = false; clientCloses++; },
+    };
+  };
+
+  const agyMain = installAgyMain({
+    session,
+    runtimeDir,
+    cwd: runtimeDir,
+    enabled: true,
+    exe: () => 'agy.exe',
+    reserveRatio: 0.2,
+    getTools: () => [],
+    clientFactory,
+    bridgeFactory: async () => ({ mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, close: async () => {} }),
+    refreshUsage: () => null,
+    now: () => clock,
+  });
+
+  // 1) AGY 턴 1
+  await session.agent.runPromptMessages([{ role: 'user', content: 'AGY 첫 지시', timestamp: clock }]);
+  assert.equal(clientCreations, 1);
+
+  // 2) 주간 잔여 15% → Pi 네이티브 턴 2
+  recordAgyUsage(runtimeDir, { weekly: { remaining: 0.15, resetAt: clock + 86_400_000 } }, { now: clock, reserveRatio: 0.2 });
+  await session.agent.runPromptMessages([{ role: 'user', content: '네이티브 지시', timestamp: clock + 1 }]);
+  assert.equal(clientCloses, 0, 'fallback does not kill the live AGY session');
+
+  // 3) 주간 리셋 후 AGY 복귀 → 강제 리셋 없이 같은 세션을 재사용하고 빠진 네이티브 턴만 붙인다.
+  clock += 86_400_000 + 1000;
+  await session.agent.runPromptMessages([{ role: 'user', content: 'AGY 복귀 지시', timestamp: clock }]);
+  assert.equal(clientCreations, 1);
+  assert.equal(clientCloses, 0);
+  assert.match(receivedPrompts[1], /네이티브 지시/);
+  assert.match(receivedPrompts[1], /PI_NATIVE_REPLY/);
+  assert.doesNotMatch(receivedPrompts[1], /AGY 첫 지시/, 'already-seen AGY turns are not duplicated');
+
+  // 4) 명시적 수동 /compact → AGY 세션을 닫고, 다음 턴은 새 세션에 compactionSummary를 실어 연다.
+  session.agent.state.messages = [
+    { role: 'compactionSummary', summary: '앞선 핵심 요약 내용' },
+    { role: 'user', content: '최근 남은 지시', timestamp: clock + 10 },
+  ];
+  session.emitSessionEvent({ type: 'compaction_end', reason: 'manual', aborted: false, result: { summary: '앞선 핵심 요약 내용' } });
+  assert.equal(clientCloses, 1);
+
+  await session.agent.runPromptMessages([{ role: 'user', content: '압축 뒤 첫 지시', timestamp: clock + 20 }]);
+  assert.equal(clientCreations, 2);
+  assert.match(receivedPrompts[2], /\[Conversation Summary\]\n앞선 핵심 요약 내용/);
+  assert.match(receivedPrompts[2], /\[User\]\n최근 남은 지시/);
+
+  // 5) 살아 있는 AGY 세션에서 이전 동기화 지점이 사라진 상태(분기 이탈 등)로 복귀하면 중복 문맥을 막기 위해 먼저 리셋한다.
+  recordAgyUsage(runtimeDir, { weekly: { remaining: 0.15, resetAt: clock + 86_400_000 } }, { now: clock, reserveRatio: 0.2 });
+  await session.agent.runPromptMessages([{ role: 'user', content: '분기 이탈 전 네이티브', timestamp: clock + 25 }]);
+  session.agent.state.messages = [{ role: 'user', content: '다른 갈래 지시', timestamp: clock + 26 }];
+  clock += 86_400_000 + 1000;
+  await session.agent.runPromptMessages([{ role: 'user', content: '이탈 뒤 AGY 지시', timestamp: clock }]);
+  assert.equal(clientCloses, 2);
+  assert.equal(clientCreations, 3);
+  assert.match(receivedPrompts[3], /다른 갈래 지시/);
+
+  // 6) 명시적 /tree 분기 이동 → resetSession('tree')로 AGY 세션이 닫힌다.
+  agyMain.resetSession('tree');
+  assert.equal(clientCloses, 3);
+
+  await agyMain.dispose();
+});
+
+test('installAgyMain defers resetSession until an active turn finishes', async t => {
+  const runtimeDir = tempDir(t);
+  const { session } = createMockSession();
+  let releaseTurn;
+  let closes = 0;
+  const clientFactory = ({ onUpdate }) => ({
+    get running() { return true; },
+    async prompt() {
+      await new Promise(resolve => { releaseTurn = resolve; });
+      onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '끝' } });
+      return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } };
+    },
+    close() { closes++; },
+  });
+  const agyMain = installAgyMain({
+    session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe', getTools: () => [], clientFactory,
+    bridgeFactory: async () => ({ mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, close: async () => {} }),
+    refreshUsage: () => null,
+  });
+
+  const running = session.agent.runPromptMessages([{ role: 'user', content: '진행 중', timestamp: 1 }]);
+  while (!releaseTurn) await new Promise(resolve => setImmediate(resolve));
+  agyMain.resetSession('tree');
+  assert.equal(closes, 0, 'active turn is not killed mid-flight');
+  releaseTurn();
+  await running;
+  assert.equal(closes, 1, 'deferred reset runs right after the turn finishes');
+
+  await agyMain.dispose();
 });

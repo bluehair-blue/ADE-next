@@ -16,10 +16,16 @@ import {
   rememberAgyExhausted,
 } from './agy-cli.mjs';
 import { acpToolOutput, classifyAcpError, createAgyAcpClient } from './agy-acp-client.mjs';
+import {
+  acquireCliMainPolicy,
+  buildPriorContextPreface as buildCliPriorContextPreface,
+  normalizeCliTurnUsage,
+  recordCliSessionUsage,
+  zeroPiUsage,
+} from './cli-main-policy.mjs';
 
 const AGY_MAIN_PROVIDERS = ['google-vertex', 'google', 'github-copilot'];
 const EXCLUDED_NATIVE_TOOLS = new Set(['terminal', 'read', 'write', 'edit', 'grep', 'find', 'ls']);
-const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 
 function normalizeAcpToolName(name) {
   if (!name) return 'tool';
@@ -71,36 +77,10 @@ function addAcpUsage(sum, usage) {
 }
 
 // AGY가 턴 끝에 주는 사용량은 그 턴의 모든 모델 호출을 더한 값이다(도구를 쓸 때마다 컨텍스트를 다시 읽는다).
-// Pi는 마지막 메시지의 totalTokens를 지금의 컨텍스트 크기로 보고 상태줄과 자동 압축에 쓰므로,
-// AGY가 usage_update로 알려 준 실제 컨텍스트 크기(contextTokens)를 거기에 둔다. 입력·출력·캐시는 합계 그대로 둔다.
-function toPiUsage(acpUsage, contextTokens) {
-  if (!acpUsage || typeof acpUsage !== 'object') {
-    return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { ...ZERO_COST } };
-  }
-  const input = acpUsage.inputTokens ?? 0;
-  const output = acpUsage.outputTokens ?? 0;
-  const cacheRead = acpUsage.cachedReadTokens ?? 0;
-  const cacheWrite = acpUsage.cachedWriteTokens ?? 0;
-  return {
-    input,
-    output,
-    cacheRead,
-    cacheWrite,
-    totalTokens: contextTokens || (acpUsage.totalTokens ?? (input + output)),
-    cost: { ...ZERO_COST },
-  };
-}
-
-function messageTextOf(message) {
-  if (!message) return '';
-  if (typeof message.content === 'string') return message.content;
-  if (Array.isArray(message.content)) {
-    return message.content
-      .filter(part => part?.type === 'text' && typeof part.text === 'string')
-      .map(part => part.text)
-      .join('\n');
-  }
-  return '';
+// Pi의 isContextOverflow와 상태줄은 실제 컨텍스트 크기를 기준으로 보므로 공용 정책으로 정규화하고,
+// 턴 합계 원본은 ADE 집계와 Pi sessionManager.appendUsage로 분리해 남긴다.
+function toPiUsage(acpUsage, contextTokens, contextWindow = 0) {
+  return normalizeCliTurnUsage({ usage: acpUsage, contextTokens, contextWindow });
 }
 
 /**
@@ -127,26 +107,13 @@ export function toAcpPromptBlocks(messages, { preface = '' } = {}) {
 }
 
 /**
- * AGY ACP 세션이 처음 열릴 때 이미 앞선 대화가 있으면(예: /resume 또는 인계 후 복귀) 최근 턴 요약을 만든다.
+ * AGY ACP 세션이 처음 열릴 때 이미 앞선 대화가 있으면(예: /resume, /compact, 인계 후 복귀) 요약과 최근 턴을 머리말로 만든다.
  */
-export function buildPriorContextPreface(existingMessages, maxTurns = 6, maxChars = 12_000) {
-  // AGY 턴은 도구 호출마다 메시지가 나뉜다. 이어진 어시스턴트 메시지 가운데 마지막 것이 그 턴의 답이다.
-  const relevant = (existingMessages ?? []).filter(m => m.role === 'user' || m.role === 'assistant')
-    .filter((m, index, all) => m.role === 'user' || all[index + 1]?.role !== 'assistant');
-  if (!relevant.length) return '';
-  const tail = relevant.slice(-maxTurns * 2);
-  const lines = [];
-  let total = 0;
-  for (const m of tail) {
-    const text = messageTextOf(m).trim();
-    if (!text) continue;
-    const chunk = `[${m.role === 'user' ? 'User' : 'Assistant'}]\n${text.slice(0, 3000)}`;
-    if (total + chunk.length > maxChars) break;
-    lines.push(chunk);
-    total += chunk.length;
-  }
-  if (!lines.length) return '';
-  return `Earlier conversation context from this Pi session (before AGY attached):\n\n${lines.join('\n\n')}`;
+export function buildPriorContextPreface(existingMessages, maxTurnsOrOptions = 6, maxChars = 12_000) {
+  const options = typeof maxTurnsOrOptions === 'object' && maxTurnsOrOptions !== null
+    ? { harnessName: 'AGY', ...maxTurnsOrOptions }
+    : { harnessName: 'AGY', maxTurns: maxTurnsOrOptions, maxChars };
+  return buildCliPriorContextPreface(existingMessages, options);
 }
 
 /**
@@ -269,6 +236,7 @@ export function installAgyMain({
   onStatus = () => {},
   onGuardBlock = () => {},
   onFilesChanged = () => {},
+  onTrailingUsage = () => {},
   trace = () => {},
   clientFactory = createAgyAcpClient,
   bridgeFactory = createAdeToolBridge,
@@ -278,11 +246,16 @@ export function installAgyMain({
   const agent = session.agent;
   const originalRunPromptMessages = agent.runPromptMessages.bind(agent);
   const originalRunContinuation = agent.runContinuation.bind(agent);
+  const policy = acquireCliMainPolicy(session, { trace });
   let client = null;
   let bridge = null;
   let disposed = false;
   let active = false;
   let agySessionHasContext = false;
+  let lastKnownContextTokens = 0;
+  let lastKnownContextWindow = 0;
+  let lastSyncedMessage = null;
+  let pendingReset = false;
 
   const isEligible = () => {
     if (!enabled || disposed) return { ok: false, reason: 'disabled' };
@@ -298,6 +271,26 @@ export function installAgyMain({
     if (blockedUntil) return { ok: false, reason: 'exhausted', agyId, result: { status: 'exhausted', model: agyId, recheckAt: blockedUntil } };
     return { ok: true, executable, modelId: model.id, thinkingLevel, agyId };
   };
+
+  function resetSession(reason = 'manual') {
+    if (active) {
+      pendingReset = true;
+      return;
+    }
+    client?.close();
+    client = null;
+    agySessionHasContext = false;
+    lastKnownContextTokens = 0;
+    lastKnownContextWindow = 0;
+    lastSyncedMessage = null;
+    pendingReset = false;
+    trace('agy_main.session_reset', { reason });
+  }
+
+  const unregisterWrapper = policy.registerWrapper({
+    isActiveForNextTurn: () => isEligible().ok,
+    onReset: reason => resetSession(reason),
+  });
 
   async function ensureClient(executable) {
     if (client?.running) return client;
@@ -321,6 +314,9 @@ export function installAgyMain({
       onUpdate: (update) => currentUpdateHandler?.(update),
     });
     agySessionHasContext = false;
+    lastKnownContextTokens = 0;
+    lastKnownContextWindow = 0;
+    lastSyncedMessage = null;
     return client;
   }
 
@@ -335,20 +331,25 @@ export function installAgyMain({
     await agent.runWithLifecycle(async signal => {
       active = true;
       const model = agent.state.model;
-      const newAssistantMessage = () => ({
-        role: 'assistant',
-        content: [],
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
-        usage: toPiUsage(null),
-        stopReason: 'stop',
-        timestamp: Date.now(),
-      });
+      const newAssistantMessage = () => {
+        const msg = {
+          role: 'assistant',
+          content: [],
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          usage: zeroPiUsage(),
+          stopReason: 'stop',
+          timestamp: Date.now(),
+        };
+        policy.markCliMessage(msg);
+        return msg;
+      };
       let assistantMessage = newAssistantMessage();
       let assistantStarted = false;
       const finishedMessages = [];
       let contextTokens = 0;
+      let contextWindow = 0;
       const startedTools = new Map();
       // 차단된 뒤 모델이 아직 글을 내지 않은 것들. 남은 채로 턴이 끝나면 차단 때문에 끊긴 것이다.
       const unansweredBlocks = [];
@@ -375,16 +376,39 @@ export function installAgyMain({
       };
 
       // 턴을 닫는다. 열린 메시지가 없는데 알릴 것이 있으면(중단, 오류, 글이 하나도 없던 턴, 명령 차단으로 끊긴 턴) 메시지를 하나 연다.
-      const endTurn = async ({ stopReason, errorMessage, usage, placeholder = '' }) => {
+      const endTurn = async ({ stopReason, errorMessage, rawAcpUsage, effectiveContextTokens = 0, placeholder = '' }) => {
+        const willEmitMessageEnd = assistantStarted || stopReason !== 'stop' || !finishedMessages.length || !!placeholder;
         if (!assistantStarted && (stopReason !== 'stop' || !finishedMessages.length || placeholder)) {
           assistantMessage.content.push({ type: 'text', text: placeholder });
           await ensureAssistantStarted();
         }
         const last = assistantStarted ? assistantMessage : finishedMessages.at(-1);
-        if (usage) last.usage = usage;
+        policy.markCliMessage(last);
+        const effectiveWindow = contextWindow || lastKnownContextWindow || (model?.contextWindow ?? 0);
+        const normalized = (rawAcpUsage || effectiveContextTokens > 0)
+          ? toPiUsage(rawAcpUsage, effectiveContextTokens, effectiveWindow)
+          : null;
+        if (normalized) {
+          // 도구 직후 글 없이 끝난 턴은 이미 0 usage로 message_end가 나가 디스크에 저장됐다.
+          // 이때는 last.usage에 totalTokens(컨텍스트 표시용)만 두고, input·output·캐시는 cli_turn_usage에만 기록해 이중 집계를 막는다.
+          last.usage = willEmitMessageEnd
+            ? normalized.piUsage
+            : { ...zeroPiUsage(), totalTokens: normalized.piUsage.totalTokens };
+          policy.setRawUsage(last, normalized.rawUsage);
+        }
         last.stopReason = stopReason;
         if (errorMessage) last.errorMessage = errorMessage;
         await closeAssistant();
+        if (normalized) {
+          if (willEmitMessageEnd) {
+            recordCliSessionUsage(session, model, normalized.excessUsage, 'cli_turn_excess', { trace });
+          } else {
+            recordCliSessionUsage(session, model, normalized.rawUsage, 'cli_turn_usage', { trace });
+            try { onTrailingUsage({ usage: normalized.rawUsage, stopReason }); } catch {}
+          }
+        }
+        policy.persistCliTurn(last, 'agy');
+        if (agySessionHasContext) lastSyncedMessage = last;
         await agent.processEvents({ type: 'turn_end', message: last, toolResults: [] });
         await agent.processEvents({ type: 'agent_end', messages: finishedMessages });
       };
@@ -409,7 +433,14 @@ export function installAgyMain({
         if (!update || typeof update !== 'object') return;
         const kind = update.sessionUpdate;
         if (kind === 'usage_update') {
-          if (Number.isFinite(update.used) && update.used > 0) contextTokens = update.used;
+          if (Number.isFinite(update.used) && update.used > 0) {
+            contextTokens = update.used;
+            lastKnownContextTokens = update.used;
+          }
+          if (Number.isFinite(update.size) && update.size > 0) {
+            contextWindow = update.size;
+            lastKnownContextWindow = update.size;
+          }
           return;
         }
         if (kind === 'agent_message_chunk' && update.content?.type === 'text') {
@@ -460,10 +491,24 @@ export function installAgyMain({
       }
 
       try {
+        const hadLiveClient = !!client?.running;
+        const syncedIndex = hadLiveClient && lastSyncedMessage ? priorMessages.lastIndexOf(lastSyncedMessage) : -1;
+        // 살아 있는 AGY 세션에서 이전 동기화 지점을 못 찾으면(분기 이탈·외부 세션 교체) 중복 문맥을 막기 위해 먼저 리셋한다.
+        if (hadLiveClient && !agySessionHasContext && syncedIndex < 0) {
+          client?.close();
+          client = null;
+          lastKnownContextTokens = 0;
+          lastKnownContextWindow = 0;
+          lastSyncedMessage = null;
+          trace('agy_main.session_reset', { reason: 'context_diverged' });
+        }
         const acp = await ensureClient(check.executable);
         const turnParts = [];
         if (!agySessionHasContext) {
-          const prior = buildPriorContextPreface(priorMessages);
+          // 살아 있는 AGY 세션으로 폴백·모델 전환 뒤 복귀할 때는 세션을 리셋하지 않고 빠진 네이티브 턴만 이어 붙인다.
+          const prior = syncedIndex >= 0
+            ? buildPriorContextPreface(priorMessages.slice(syncedIndex + 1), { header: 'Conversation turns handled outside AGY since your last reply:' })
+            : buildPriorContextPreface(priorMessages);
           if (prior) turnParts.push(prior);
         }
         const extra = getTurnPreface();
@@ -507,14 +552,16 @@ export function installAgyMain({
           }
         }
 
+        const effectiveContextTokens = contextTokens || lastKnownContextTokens;
         await endTurn({
           stopReason: promptResult?.stopReason === 'cancelled' || signal.aborted ? 'aborted' : 'stop',
-          usage: toPiUsage(usage, contextTokens),
+          rawAcpUsage: usage,
+          effectiveContextTokens,
           placeholder: [...new Set(unansweredBlocks.map(b => b.verdict?.message).filter(Boolean))].join('\n'),
         });
 
         try { forgetAgyExhausted(runtimeDir, check.agyId); } catch {}
-        trace('agy_main.result', { status: 'ok', model: check.agyId, usage, contextTokens });
+        trace('agy_main.result', { status: 'ok', model: check.agyId, usage, contextTokens: effectiveContextTokens });
         // 주간 잔여량을 백그라운드로 갱신해 20% 미만이 되면 다음 턴부터 자동으로 기존 연결로 인계한다.
         try {
           Promise.resolve(refreshUsage?.({ exe: check.executable, runtimeDir, reserveRatio })).then(() => {
@@ -524,10 +571,9 @@ export function installAgyMain({
         } catch {}
       } catch (error) {
         await queue;
-        // 앞선 지시가 끝난 뒤 이어가다 끊겼으면 거기까지의 사용량을 싣는다.
-        const spent = usage ? toPiUsage(usage, contextTokens) : undefined;
+        const effectiveContextTokens = contextTokens || lastKnownContextTokens;
         if (signal.aborted || error?.name === 'AbortError') {
-          await endTurn({ stopReason: 'aborted', usage: spent });
+          await endTurn({ stopReason: 'aborted', rawAcpUsage: usage, effectiveContextTokens: usage || contextTokens ? effectiveContextTokens : 0 });
           return;
         }
         const status = classifyAcpError(error);
@@ -543,11 +589,12 @@ export function installAgyMain({
           return;
         }
         // 이미 일부 출력이 나간 뒤 끊긴 경우에만 오류로 마무리한다.
-        await endTurn({ stopReason: 'error', errorMessage: error.message, usage: spent });
+        await endTurn({ stopReason: 'error', errorMessage: error.message, rawAcpUsage: usage, effectiveContextTokens: usage || contextTokens ? effectiveContextTokens : 0 });
       } finally {
         currentUpdateHandler = null;
         currentGuardBlockHandler = null;
         active = false;
+        if (pendingReset) resetSession('deferred');
       }
     });
 
@@ -599,8 +646,12 @@ export function installAgyMain({
 
   return {
     get active() { return active; },
+    rawUsageOf: message => policy.rawUsageOf(message),
+    resetSession,
     async dispose() {
       disposed = true;
+      unregisterWrapper();
+      policy.release();
       agent.runPromptMessages = originalRunPromptMessages;
       agent.runContinuation = originalRunContinuation;
       client?.close();

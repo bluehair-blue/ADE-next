@@ -126,6 +126,28 @@ test('actual SDK CustomEditor cascades providers to models and requires a separa
   assert.deepEqual(userSubmissions, submitted);
 });
 
+test('empty bracketed paste from Windows Terminal Ctrl+V runs the clipboard paste; text pastes stay text', async () => {
+  let editor;
+  const ui = {
+    addAutocompleteProvider() {},
+    setEditorComponent(factory) {
+      editor = factory({requestRender() {}}, {borderColor: s => s, selectList: {selectedPrefix: s => s, selectedText: s => s, description: s => s, scrollInfo: s => s, noMatch: s => s}}, {matches: () => false});
+    },
+  };
+  await installNativeArgumentCompletion({ui});
+  // Pi wires its clipboard paste only into a custom editor that has an actionHandlers Map and no onPasteImage yet.
+  assert.ok(editor.actionHandlers instanceof Map);
+  assert.equal(editor.onPasteImage, undefined);
+  let clipboardPastes = 0;
+  editor.onPasteImage = () => { clipboardPastes++; };
+  editor.handleInput('\x1b[200~\x1b[201~');
+  assert.equal(clipboardPastes, 1);
+  assert.equal(editor.getText(), '');
+  editor.handleInput('\x1b[200~plain text\x1b[201~');
+  assert.equal(clipboardPastes, 1);
+  assert.equal(editor.getText(), 'plain text');
+});
+
 test('user model selection offers only actual model-supported reasoning levels and cancellation preserves level', async () => {
   const runtime = await ModelRuntime.create({credentials: {async read() {}, async list() {return [];}}, modelsPath: null, modelsStorePath: null, refreshOnCreate: false, allowModelNetwork: false});
   const model = runtime.getModels().find(m => m.reasoning && getSupportedThinkingLevels(m).length > 1);

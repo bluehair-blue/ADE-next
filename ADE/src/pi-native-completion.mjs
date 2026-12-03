@@ -50,12 +50,16 @@ export function createNativeReasoningSelection(pi) {
   };
 }
 
+// Windows Terminal keeps Ctrl+V for its own paste. With only an image on the clipboard it sends this empty paste.
+const EMPTY_BRACKETED_PASTE = '\x1b[200~\x1b[201~';
+
 export class ArgumentCompletionEditor extends CustomEditor {
   constructor(tui, theme, keybindings, onUserSubmit) {
     super(tui, theme, keybindings);
     this.onUserSubmit = onUserSubmit;
   }
   handleInput(data) {
+    if (data === EMPTY_BRACKETED_PASTE && this.onPasteImage) { this.onPasteImage(); return; }
     const original = this.onSubmit;
     this.onSubmit = text => {
       const afterSubmit = this.onUserSubmit?.(text);
