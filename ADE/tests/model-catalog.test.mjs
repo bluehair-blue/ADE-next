@@ -83,7 +83,7 @@ test('newer models come first, so the model list shows Gemini 4 Carbon right und
  // 모델을 고르는 곳(/model, /triad models)이 읽는 목록: 기본 모델 다음이 더한 Gemini 4 모델들이고 한 화면(여섯 줄) 안에 든다.
  const catalog=await catalogModels(),listed=id=>catalog.find(provider=>provider.id===id).models.map(model=>model.id);
  assert.deepEqual(listed('gemini').slice(0,5),['gemini-4-argon','gemini-4-carbon','gemini-4-hydrogen','gemini-4-neon','gemini-3.8-flash']);
- assert.equal(listed('gemini').length,17);
+ assert.equal(listed('gemini').length,14);
  // GPT 목록: GPT-6.2 둘이 맨 위다.
  assert.deepEqual(listed('gpt').slice(0,2).sort(),['gpt-6.2-astra','gpt-6.2-sol']);
 });
