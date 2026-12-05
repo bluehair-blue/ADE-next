@@ -245,6 +245,60 @@ test('createProjectRouter.resumeSession switches project & session via facade.re
  assert.ok(calls.includes('closeHost4')&&calls.includes('dispose4'));
 });
 
+test('real createPiHost + createProjectRouter.resumeSession switches across projects without self-blocking on router.busy',async t=>{
+ const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ade-resume-cross-')));
+ const runtime=path.join(root,'runtime');
+ fs.mkdirSync(path.join(root,'projects','alpha'),{recursive:true});
+ fs.mkdirSync(path.join(root,'projects','beta'),{recursive:true});
+ const app=await createApp({projects:fixtureProjects(root),runtime,port:0});
+ let current;
+ t.after(async()=>{
+  await current?.host?.runtime.dispose().catch(()=>{});
+  await current?.host?.close().catch(()=>{});
+  await current?.monitor?.close().catch(()=>{});
+  await app.close();
+  fs.rmSync(root,{recursive:true,force:true});
+ });
+
+ const [alpha,beta]=app.library.list();
+ const mainBeta=await app.team.main(beta.id,'gpt');
+ const betaSess=writePiSession(runtime,mainBeta.id,beta.path,'beta-resume-1',{title:'베타 이전 작업'});
+
+ const modelRuntime=await ModelRuntime.create({credentials:new InMemoryCredentialStore(),modelsPath:null,refreshOnCreate:false,allowModelNetwork:false});
+ const modelRuntimeFactory=async()=>({modelRuntime,getModel:()=>modelRuntime.getModel('openai-codex','gpt-6-astra')});
+
+ let router;
+ const connect=selection=>connectPiMonitor({runtimeDir:runtime,server:app.url,...selection});
+ const monAlpha=await connect({projectId:alpha.id});
+ const hostAlpha=await createPiHost({monitor:monAlpha,runtimeDir:runtime,isRouting:()=>Boolean(router?.busy),modelRuntimeFactory});
+ current={host:hostAlpha,monitor:monAlpha};
+ const facade=createPiRuntimeSwitch(hostAlpha.runtime);
+ facade.setRebindSession(async session=>{await session.bindExtensions({});});
+ await hostAlpha.runtime.session.bindExtensions({});
+
+ router=createProjectRouter({
+  getCurrent:()=>current,
+  setCurrent:next=>{current=next;},
+  facade,
+  connect,
+  createHost:args=>createPiHost({...args,runtimeDir:runtime,isRouting:()=>Boolean(router?.busy),modelRuntimeFactory}),
+  surface(){},
+  terminal:{projectName:alpha.name,setTitle(){}},
+ });
+
+ // closeReason({includeRouting:false})를 넘겨야 전환 중 router.busy 스스로에 막히지 않고 타 프로젝트 세션을 복원한다.
+ await router.resumeSession({
+  project:beta,
+  session:{key:betaSess.key,title:'베타 이전 작업'},
+  isBusy:()=>Boolean(current.host.closeReason({includeRouting:false})),
+ });
+
+ assert.equal(current.monitor.project.id,beta.id);
+ assert.equal(current.host.runtime.session.sessionManager.getSessionId(),'beta-resume-1');
+ assert.equal(current.host.closeReason(),'');
+ assert.equal(router.busy,false);
+});
+
 test('helpers sanitize labels, strip terminal control sequences, handle missing sameFilePath, and preserve & in Windows URLs',()=>{
  // sanitizeSurfaceLabel: 제어문자·따옴표·세미콜론·선두 대시 제거 + 서로게이트 쌍 안전 절단
  assert.equal(sanitizeSurfaceLabel('---"hello";`world`\n'), 'hello world');

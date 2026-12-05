@@ -65,8 +65,8 @@ export async function claimPiInstruction({record,monitor,request}){
 }
 export async function launchPi(options,{connectMonitor=connectPiMonitor,hostFactory=createPiHost,isTTY=()=>process.stdin.isTTY&&process.stdout.isTTY}={}){
  const debugContext={projectId:options.projectId},debug=createDebugLogger({runtimeDir:options.runtimeDir||(options.surfaceState?path.dirname(path.resolve(options.surfaceState)):defaultRuntimeDir),component:'pi-cli',context:debugContext});debug.write('launch.start',options);const fatal=(error,origin)=>debug.emergency('process.fatal',{error,origin},{level:'error'});process.on('uncaughtExceptionMonitor',fatal);let host,monitor,mode;
- const getCloseReason=()=>host?.closeReason?.() || (!mode?'Pi가 지시를 준비하는 중입니다.':'');
- const stopWatching=watchTerminalClose({reason:getCloseReason,quit:async()=>{if(mode)return mode.shutdown({confirmed:true});await host?.close();await monitor?.close?.();process.exit(0);}});
+ const getCloseReason=opts=>host?.closeReason?.(opts) || (!mode?'Pi가 지시를 준비하는 중입니다.':'');
+ const stopWatching=watchTerminalClose({reason:()=>getCloseReason(),quit:async()=>{if(mode)return mode.shutdown({confirmed:true});await host?.close();await monitor?.close?.();process.exit(0);}});
  // 프로젝트를 지정하지 않고 연 창은 첫 지시가 프로젝트를 정할 때까지 준비 상태 파일에 프로젝트를 적지 않는다. 적어 두면 같은 프로젝트를 지정해 다시 열 때 Start-PiSurface.ps1이 첫 지시 대기를 넘겨받아 이전 대화를 잇지 않는다.
  let assigned=!!options.projectId;
  const surface=(status,changes={})=>{debug.write('surface.status',{status,...changes});updateSurfaceState(options.surfaceState,{surfaceId:options.surfaceId,hostPid:process.pid,windowTitlePrefix:piWindowTitlePrefix(process.pid),status,...changes,...(assigned?{}:{projectId:null})});};
@@ -138,7 +138,8 @@ export async function launchPi(options,{connectMonitor=connectPiMonitor,hostFact
         if(project.id===monitor.project.id){
          await activeMode.handleResumeSession(session.file);
         }else{
-         await projectRouter.resumeSession({project,session,isBusy:()=>Boolean(getCloseReason()),onAfterSwitch:drainTransitionCommands});
+         // resumeSession 내부에서 projectRouter.busy를 스스로 켜므로, 진행 중 재검사는 routing을 제외한 실제 작업만 본다.
+         await projectRouter.resumeSession({project,session,isBusy:()=>Boolean(getCloseReason({includeRouting:false})),onAfterSwitch:drainTransitionCommands});
         }
        }catch(error){
         activeMode.showError?.('세션을 열 수 없습니다: '+(error?.message||error));
@@ -152,7 +153,7 @@ export async function launchPi(options,{connectMonitor=connectPiMonitor,hostFact
     return {component:selector,focus:selector};
    });
   };
-  surface('ready',{provider:monitor.worker.provider,model:host.runtime.session.model?.id,thinkingLevel:host.runtime.session.thinkingLevel,projectId:monitor.project.id,monitorUrl:piMonitorUrl(options.server,monitor.project.id,{surfaceId:options.surfaceId,follow:unassigned}),workerId:monitor.workerId,awaitingNewInstruction:awaitingInstruction});for(const queued of transitionCommands.splice(0))if(queued.monitor===monitor)void host.command(queued.message).catch(error=>host.notify(error.message,'error'));await host.run({runtime:facade,terminal,getCloseReason,openResumeSelector,onMode:value=>{mode=value;}});
+  surface('ready',{provider:monitor.worker.provider,model:host.runtime.session.model?.id,thinkingLevel:host.runtime.session.thinkingLevel,projectId:monitor.project.id,monitorUrl:piMonitorUrl(options.server,monitor.project.id,{surfaceId:options.surfaceId,follow:unassigned}),workerId:monitor.workerId,awaitingNewInstruction:awaitingInstruction});for(const queued of transitionCommands.splice(0))if(queued.monitor===monitor)void host.command(queued.message).catch(error=>host.notify(error.message,'error'));await host.run({runtime:facade,terminal,getCloseReason:()=>getCloseReason(),openResumeSelector,onMode:value=>{mode=value;}});
  }catch(error){debug.write('launch.error',{error},{level:'error'});surface('error',{error:error.message});throw error;}finally{stopWatching();await host?.close();await monitor?.close?.();debug.write('launch.closed');process.removeListener('uncaughtExceptionMonitor',fatal);await debug.close();}
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){loadEnvFile();let options;try{options=parsePiArgs(process.argv.slice(2));}catch(error){console.error(error.message);process.exitCode=1;}if(options)launchPi(options).catch(error=>{console.error(error.message);process.exitCode=1;});}
