@@ -20,14 +20,16 @@ import {ExternalBridge} from './external-bridge.mjs';
 import {Intake} from './intake.mjs';
 import {PiSurfaces} from './pi-surfaces.mjs';
 import {Sessions,conversationLibrary} from './threads.mjs';
+import {attachResumeWorkers,findSessionOccupant,validateResumeFile} from './pi-resume-guard.mjs';
+export const sanitizeSurfaceLabel=text=>[...String(text||'').replace(/[\x00-\x1f";`]/g,' ').replace(/\s+/g,' ').replace(/^[-\s]+/,'').trim()].slice(0,80).join('')||'Pi 이어가기';
 // 없앤 경로. 예전 화면이나 도구가 부르면 404가 아니라 410과 안내 문구를 돌려준다.
 const REMOVED_ROUTES=[/^\/api\/triad\//,/^\/api\/team\/main$/,/^\/api\/tasks\/[^/]+\/(message|replace|cancel)$/,/^\/api\/workers(\/[^/]+\/(run|cancel|capabilities))?$/,/^\/api\/(broadcast|message|tools)$/];
 export async function createApp({projects=projectsConfig,runtime=runtimeDir,port=configuredPort,resolveProjectIntent,surfaceOptions={}}={}){
  const debug=createDebugLogger({runtimeDir:runtime,component:'server'});debug.write('service.starting',{projects,runtime,node:process.version,platform:process.platform,arch:process.arch,version:'0.6.0',cwd:process.cwd()});
  const crash=(error,origin)=>debug.emergency('process.uncaught_exception',{error,origin},{level:'error'}),warning=error=>debug.write('process.warning',{error},{level:'warn'});process.on('uncaughtExceptionMonitor',crash);process.on('warning',warning);
- const store=new Store(runtime,{debug}),library=new Library(projects,store),artifacts=new Artifacts({library,store});await artifacts.initialize();artifacts.restore();const workers=new Workers({store,library,artifacts,runtimeDir:runtime});await workers.refresh();const team=new Team({store,workers,library});workers.team=team;const workSessions=new Sessions({store});const externalBridge=new ExternalBridge({workers,store,library,team});const intake=new Intake({runtime,library,store,externalBridge,...(resolveProjectIntent?{resolve:resolveProjectIntent}:{})});const clients=new Set();let stopService;
+ const store=new Store(runtime,{debug}),library=new Library(projects,store),artifacts=new Artifacts({library,store});await artifacts.initialize();artifacts.restore();const workers=new Workers({store,library,artifacts,runtimeDir:runtime});await workers.refresh();const team=new Team({store,workers,library});workers.team=team;const workSessions=new Sessions({store});const sessions=conversationLibrary(runtime,store.db);const externalBridge=new ExternalBridge({workers,store,library,team,resolveConversation:(key,ctx)=>sessions.findPiConversation(key,ctx)});const intake=new Intake({runtime,library,store,externalBridge,...(resolveProjectIntent?{resolve:resolveProjectIntent}:{})});const clients=new Set();const pendingResumes=new Set();let stopService;
  const surfaces=new PiSurfaces({runtime,appRoot,server:()=>`http://127.0.0.1:${server.address().port}`,...surfaceOptions});
- const sessions=conversationLibrary(runtime,store.db);const noteConversation=e=>{const file=e.sessionFile||e.worker?.sessionFile;if(file)sessions.note(file);};store.on('event',noteConversation);
+ const noteConversation=e=>{const file=e.sessionFile||e.worker?.sessionFile;if(file)sessions.note(file);};store.on('event',noteConversation);
  const publicWorker=w=>({...w,output:(w.output||'').slice(-64000),outputChars:(w.output||'').length,outputTruncated:(w.output||'').length>64000});
  const state=()=>({libraryRoot:library.root,projects:library.list(),workers:store.state.workers.map(publicWorker),artifacts:store.state.artifacts,providers:workers.providers,tasks:store.state.tasks.map(t=>({...t,output:(t.output||'').slice(-16000),outputChars:(t.output||'').length,outputTruncated:(t.output||'').length>16000})),taskHistory:{total:store.db.stats().tasks,retained:store.state.tasks.length,paged:true},seq:store.seq,capabilities:{externalBridge:1,standaloneRuntime:1,terminal:'ready',browser:'available',computer:'available',mcp:'configured via ADE connections'}});
  const monitorWrite=(res,frame)=>{if(res.destroyed)return false;if(res.writableLength>1024*1024){debug.write('monitor.slow_client',{bufferedBytes:res.writableLength},{level:'warn'});res.destroy();clients.delete(res);return false;}res.write(frame);return true;};
@@ -52,8 +54,8 @@ export async function createApp({projects=projectsConfig,runtime=runtimeDir,port
    const url=new URL(req.url,origin),route=url.pathname;
    let body={};if(req.method==='POST'){if(!req.headers['content-type']?.startsWith('application/json'))return json(415,{error:'JSON required'});const chunks=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>8*1024*1024)return json(413,{error:'Request too large'});chunks.push(chunk);}const raw=Buffer.concat(chunks).toString('utf8');try{body=JSON.parse(raw||'{}');}catch(error){debug.write('http.invalid_json',{raw,error},{level:'warn',context});throw error;}if(!route.startsWith('/api/debug/client')){const telemetry=/^\/api\/external\/[a-f0-9]{48}\/event$/.test(route);debug.write('http.body',telemetry?{eventType:body.event?.type,sourceEventId:body.event?.sourceEventId,sourceEventSeq:body.event?.sourceEventSeq,runId:body.event?.runId,eventCount:body.events?.length??1,bytes}: {body},{context});}}
    if(req.method==='GET'&&route==='/api/state')return json(200,state());
-   // ADE는 보기만 하는 화면이다. 모델에게 지시하거나 멈추게 하는 경로는 Pi 콘솔의 연결(/api/external/…)과
-   // Pi 콘솔이 쓰는 첫 지시 접수(/api/intake), 새 Pi 콘솔 열기(/api/pi/surfaces)뿐이다.
+   // ADE는 모델에게 지시하거나 멈추게 하지 않는다. 제어 경로는 Pi 콘솔 연결(/api/external/…),
+   // 첫 지시 접수(/api/intake), Pi 콘솔 열기(/api/pi/surfaces, /api/pi/resume)뿐이다.
    // 구버전 협의 패널의 경로(/api/triad/…)와 브라우저가 쓰던 지시·중지·도구 실행 경로는 없앴다.
    if(REMOVED_ROUTES.some(pattern=>pattern.test(route)))return json(410,{error:'이 기능은 없어졌습니다. 지시와 중지는 Pi 콘솔에서 합니다.'});
    // 지난 세션 목록: 메인 대화마다 거기서 나간 보조 작업이 달린다. 작업은 보관된 것 위에 지금 메모리에 있는 것을 덮어 쓴다.
@@ -66,6 +68,63 @@ export async function createApp({projects=projectsConfig,runtime=runtimeDir,port
     if(req.method==='POST'&&threadRoute[2])return json(200,sessions.markThreadRead(id,{projects:library.list(),workers:store.state.workers}));
    }
    if(req.method==='GET'&&route==='/api/pi/surfaces')return json(200,{surfaces:await surfaces.list()});
+   if(req.method==='GET'&&route==='/api/pi/resume-catalog'){await externalBridge.checkConnections();return json(200,sessions.resumeCatalog({projects:library.list(),workers:store.state.workers}));}
+   if(req.method==='POST'&&route==='/api/pi/resume'){
+    const layout=body.layout??'tab';
+    if(!['tab','right','down'].includes(layout))return json(400,{error:'Layout must be right, down, or tab.'});
+    await externalBridge.checkConnections();
+    const allProjects=library.list(),allWorkers=store.state.workers;
+    let target=null;
+    if(body.conversationKey){
+     if(typeof body.conversationKey!=='string'||!/^[a-f0-9]{64}$/.test(body.conversationKey))return json(400,{error:'유효하지 않은 대화 키입니다.'});
+     target=sessions.findPiConversation(body.conversationKey,{projects:allProjects,workers:allWorkers});
+     if(!target)return json(404,{error:'이어갈 Pi 대화를 찾을 수 없습니다.'});
+    }else if(body.threadId){
+     target=sessions.resolvePiConversation(String(body.threadId),{projects:allProjects,workers:allWorkers});
+     if(!target)return json(404,{error:'이 작업에 연결된 Pi 대화를 찾을 수 없습니다.'});
+    }else if(body.projectId){
+     library.get(body.projectId);
+     target=sessions.latestPiConversation(body.projectId,{projects:allProjects,workers:allWorkers});
+    }else return json(400,{error:'프로젝트 또는 세션을 선택하세요.'});
+    const projectId=target?.projectId||body.projectId;
+    if(!projectId)return json(400,{error:'대화의 프로젝트를 확인할 수 없습니다.'});
+    if(body.projectId&&target?.projectId&&body.projectId!==target.projectId)return json(400,{error:'선택한 프로젝트와 대화의 프로젝트가 다릅니다.'});
+    const project=library.get(projectId);
+    if(target){
+     const guardedProject=attachResumeWorkers([project],allWorkers)[0];
+     try{validateResumeFile({runtimeDir:runtime,project:guardedProject,sessionFile:target.file});}
+     catch(error){return json(400,{error:error.message});}
+     const activeConn=externalBridge.findSessionConnection(target.file);
+     const occupant=activeConn?activeConn.worker:findSessionOccupant(guardedProject.resumeWorkers,target.file);
+     if(occupant){
+      const activeSurfaceId=activeConn?(activeConn.surfaceId||'main'):(occupant.activeSurfaceId||occupant.surfaceId||'main');
+      try{
+       const focused=await surfaces.focus(activeSurfaceId);
+       return json(200,{action:'focused',surface:focused,projectId,conversationKey:target.key,message:'이미 열려 있는 Pi 콘솔 창을 앞으로 가져왔습니다.'});
+      }catch{
+       return json(409,{error:'다른 Pi 창에서 사용 중인 대화입니다. 해당 창에서 이어서 진행하세요.'});
+      }
+     }
+    }
+    const lockKey=target?'conv:'+target.key:'proj:'+projectId;
+    if(pendingResumes.has(lockKey))return json(409,{error:'이미 새 Pi 콘솔을 여는 중입니다.'});
+    pendingResumes.add(lockKey);
+    try{
+     const now=Date.now(),list=await surfaces.list();
+     const launching=list.find(s=>{
+      if(s.status!=='launching')return false;
+      const fresh=s.alive||(Number.isFinite(Date.parse(s.createdAt))&&now-Date.parse(s.createdAt)<15000);
+      if(!fresh)return false;
+      return target?s.resumeKey===target.key:(s.projectId===projectId&&!s.resumeKey);
+     });
+     if(launching)return json(409,{error:'이 작업을 여는 Pi 콘솔이 이미 시작 중입니다.'});
+     const id='resume-'+crypto.randomUUID().slice(0,12);
+     const label=sanitizeSurfaceLabel(project.name+(target?.title?' · '+target.title:''));
+     const surface=await surfaces.create({id,layout,projectId,...(target?{resumeKey:target.key}:{}),label});
+     if(surface.status==='error')return json(502,{error:surface.error||'새 Pi 콘솔을 여는 데 실패했습니다.'});
+     return json(200,{action:'launched',surface,projectId,conversationKey:target?.key??null,freshSession:!target,message:target?'새 Pi 콘솔에서 이전 작업을 이어갑니다.':'이전 Pi 대화가 없어 새 세션으로 Pi 콘솔을 열었습니다.'});
+    }finally{pendingResumes.delete(lockKey);}
+   }
    if(req.method==='POST'&&route==='/api/pi/surfaces'){if(body.projectId)library.get(body.projectId);return json(200,await surfaces.create(body));}
    const surfaceAction=route.match(/^\/api\/pi\/surfaces\/([a-zA-Z0-9_-]{1,64})\/focus$/);
    if(req.method==='POST'&&surfaceAction)return json(200,await surfaces.focus(surfaceAction[1]));

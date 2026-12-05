@@ -6,7 +6,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { evaluateAcpPermission, createAgyAcpClient } from '../src/agy-acp-client.mjs';
-import { installAgyMain, createAdeToolBridge, buildPriorContextPreface, guardContinuationPrompt } from '../src/agy-main.mjs';
+import { installAgyMain, createAdeToolBridge, buildPriorContextPreface, guardContinuationPrompt, findResumableAgySession, AGY_SESSION_ENTRY_TYPE } from '../src/agy-main.mjs';
 import { recordAgyUsage } from '../src/agy-cli.mjs';
 
 function tempDir(t) {
@@ -607,4 +607,261 @@ test('installAgyMain defers resetSession until an active turn finishes', async t
   assert.equal(closes, 1, 'deferred reset runs right after the turn finishes');
 
   await agyMain.dispose();
+});
+
+test('createAgyAcpClient uses session/resume when supported and falls back to session/new on error, missing capability, or failed verifyResume', async () => {
+  const cwd = import.meta.dirname;
+  const runCase = async ({ resumeError = false, verifyOk = true, advertiseResume = true }) => {
+    const methods = [];
+    const spawnImpl = exe => {
+      if (exe === 'taskkill.exe') return new EventEmitter();
+      const child = Object.assign(new EventEmitter(), { pid: 1001, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill() { this.emit('close', 0); } });
+      let buf = '';
+      child.stdin.setEncoding('utf8');
+      child.stdin.on('data', chunk => {
+        buf += chunk;
+        const lines = buf.split('\n');
+        buf = lines.pop();
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const msg = JSON.parse(line);
+          methods.push(msg.method);
+          if (msg.method === 'initialize') {
+            child.stdout.write(JSON.stringify({
+              jsonrpc: '2.0', id: msg.id,
+              result: { protocolVersion: 1, agentCapabilities: advertiseResume ? { sessionCapabilities: { resume: {} } } : {} },
+            }) + '\n');
+          } else if (msg.method === 'session/resume') {
+            if (resumeError) {
+              child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'Failed to read session' } }) + '\n');
+            } else {
+              child.stdout.write(JSON.stringify({
+                jsonrpc: '2.0', id: msg.id,
+                result: { sessionId: msg.params.sessionId, configOptions: [] },
+              }) + '\n');
+            }
+          } else if (msg.method === 'session/close') {
+            child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n');
+          } else if (msg.method === 'session/new') {
+            child.stdout.write(JSON.stringify({
+              jsonrpc: '2.0', id: msg.id,
+              result: { sessionId: 'fresh-sess', configOptions: [] },
+            }) + '\n');
+          } else if (msg.method === 'session/set_config_option') {
+            child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } }) + '\n');
+          }
+        }
+      });
+      return child;
+    };
+    const client = createAgyAcpClient({
+      exe: 'agy.exe',
+      cwd,
+      resumeSessionId: 'old-sess',
+      verifyResume: () => verifyOk,
+      exitWaitMs: 50,
+      spawnImpl,
+    });
+    const sid = await client.ensureSession({ model: 'gemini-4-neon', thinkingLevel: 'high' });
+    const resumed = client.resumed;
+    await client.close();
+    return { sid, resumed, methods };
+  };
+
+  const ok = await runCase({ resumeError: false, verifyOk: true });
+  assert.equal(ok.sid, 'old-sess');
+  assert.equal(ok.resumed, true);
+  assert.ok(ok.methods.includes('session/resume'));
+  assert.ok(!ok.methods.includes('session/new'));
+
+  const noCap = await runCase({ advertiseResume: false });
+  assert.equal(noCap.sid, 'fresh-sess');
+  assert.equal(noCap.resumed, false);
+  assert.ok(!noCap.methods.includes('session/resume'));
+  assert.ok(noCap.methods.includes('session/new'));
+
+  const errFallback = await runCase({ resumeError: true, verifyOk: true });
+  assert.equal(errFallback.sid, 'fresh-sess');
+  assert.equal(errFallback.resumed, false);
+  assert.ok(errFallback.methods.includes('session/resume'));
+  assert.ok(errFallback.methods.includes('session/new'));
+
+  const unverifiedFallback = await runCase({ resumeError: false, verifyOk: false });
+  assert.equal(unverifiedFallback.sid, 'fresh-sess');
+  assert.equal(unverifiedFallback.resumed, false);
+  assert.ok(unverifiedFallback.methods.includes('session/close'));
+  assert.ok(unverifiedFallback.methods.includes('session/new'));
+});
+
+test('installAgyMain persists AGY sessionId, resumes cleanly across restarts, appends only missed turns, and rejects every unsafe boundary', async t => {
+  const runtimeDir = tempDir(t);
+  const branchEntries = [];
+  const allEntries = [];
+  let activePiSessionId = 'pi-session-A';
+  const makeSession = () => {
+    const base = createMockSession();
+    base.session.sessionManager = {
+      ...base.session.sessionManager,
+      getSessionId: () => activePiSessionId,
+      getBranch: () => branchEntries.slice(),
+      getEntries: () => allEntries.slice(),
+      appendCustomEntry(customType, data) {
+        const entry = { id: `e-${allEntries.length + 1}`, type: 'custom', customType, data };
+        branchEntries.push(entry);
+        allEntries.push(entry);
+      },
+    };
+    return base;
+  };
+
+  let nextFreshId = 1;
+  const makeClientFactory = (bridgeRef, { simulateToolsList = true, stopReason = 'end_turn' } = {}) => {
+    const seen = [];
+    const factory = opts => {
+      let sid = null;
+      let isResumed = false;
+      const rec = { opts, prompts: [] };
+      seen.push(rec);
+      return {
+        get sessionId() { return sid; },
+        get resumed() { return isResumed; },
+        get running() { return true; },
+        async ensureSession() {
+          if (opts.resumeSessionId) {
+            if (simulateToolsList) bridgeRef.toolsListCount++;
+            const ok = opts.verifyResume ? await opts.verifyResume() : true;
+            if (ok) {
+              sid = opts.resumeSessionId;
+              isResumed = true;
+              return sid;
+            }
+          }
+          sid = `agy-sess-${nextFreshId++}`;
+          isResumed = false;
+          return sid;
+        },
+        async prompt({ promptBlocks }) {
+          if (!sid) await this.ensureSession();
+          rec.prompts.push(promptBlocks.map(b => b.text).join('\n'));
+          opts.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '답변' } });
+          return { stopReason, usage: { inputTokens: 20, outputTokens: 5, totalTokens: 25 } };
+        },
+        close() {},
+      };
+    };
+    return { factory, seen };
+  };
+
+  // 1) 첫 번째 실행: 새 세션 생성 후 ade_agy_session 기록.
+  const first = makeSession();
+  const b1 = { mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, toolsListCount: 0, close: async () => {} };
+  const c1 = makeClientFactory(b1);
+  const m1 = installAgyMain({
+    session: first.session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe',
+    getTools: () => [], getSystemPromptAppend: () => 'STATIC_PROMPT',
+    clientFactory: c1.factory, bridgeFactory: async () => b1, refreshUsage: () => null,
+  });
+  await first.session.agent.runPromptMessages([{ role: 'user', content: '첫 질문', timestamp: 100 }]);
+  await m1.dispose();
+
+  const savedEntry = branchEntries.find(e => e.customType === AGY_SESSION_ENTRY_TYPE);
+  assert.equal(savedEntry?.data?.sessionId, 'agy-sess-1');
+  assert.equal(savedEntry?.data?.piSessionId, 'pi-session-A');
+
+  // 2) 재시작 + 네이티브 폴백 턴이 뒤에 끼어 있는 경우 → 재개 성공 & 누락 턴만 머리말로 부착.
+  const second = makeSession();
+  second.session.agent.state.messages = [
+    ...first.session.agent.state.messages,
+    { role: 'user', content: '네이티브 질문', timestamp: 150 },
+    { role: 'assistant', content: [{ type: 'text', text: '네이티브 답변' }], stopReason: 'stop', timestamp: 151 },
+  ];
+  const b2 = { mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, toolsListCount: 0, close: async () => {} };
+  const c2 = makeClientFactory(b2, { simulateToolsList: true });
+  const m2 = installAgyMain({
+    session: second.session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe',
+    getTools: () => [], getSystemPromptAppend: () => 'STATIC_PROMPT',
+    clientFactory: c2.factory, bridgeFactory: async () => b2, refreshUsage: () => null,
+  });
+  await second.session.agent.runPromptMessages([{ role: 'user', content: '재개 후 질문', timestamp: 200 }]);
+  assert.equal(c2.seen[0].opts.resumeSessionId, 'agy-sess-1');
+  assert.match(c2.seen[0].prompts[0], /네이티브 질문/);
+  assert.match(c2.seen[0].prompts[0], /네이티브 답변/);
+  assert.doesNotMatch(c2.seen[0].prompts[0], /첫 질문/, 'already-seen turn is not resent');
+  await m2.dispose();
+
+  // 3) verifyResume 실패(tools/list 미수신) → session/new로 폴백하고 앞선 머리말을 붙여 문맥 보존.
+  const third = makeSession();
+  third.session.agent.state.messages = second.session.agent.state.messages.slice();
+  const b3 = { mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, toolsListCount: 0, close: async () => {} };
+  const c3 = makeClientFactory(b3, { simulateToolsList: false });
+  const m3 = installAgyMain({
+    session: third.session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe',
+    getTools: () => [], getSystemPromptAppend: () => 'STATIC_PROMPT',
+    clientFactory: c3.factory, bridgeFactory: async () => b3, refreshUsage: () => null,
+  });
+  await third.session.agent.runPromptMessages([{ role: 'user', content: '폴백 확인 질문', timestamp: 300 }]);
+  assert.equal(c3.seen[0].opts.resumeSessionId, 'agy-sess-1');
+  assert.match(c3.seen[0].prompts[0], /재개 후 질문/, 'fallback to session/new includes prior context preface');
+  await m3.dispose();
+
+  // 4) 양성 대조 + 모든 안전 경계 검증(각 변형 전후 양성 대조 확인).
+  const latestSaved = branchEntries.at(-1);
+  const promptHash = latestSaved.data.promptHash;
+  const priorMsgs = third.session.agent.state.messages;
+  const check = (opts = {}) => findResumableAgySession(third.session, { cwd: runtimeDir, promptHash, priorMessages: priorMsgs, ...opts });
+
+  assert.equal(check()?.sessionId, latestSaved.data.sessionId, 'positive control passes before mutations');
+
+  // Pi 세션 포크 / 빈 piSessionId
+  activePiSessionId = 'pi-session-FORKED';
+  assert.equal(check(), null);
+  activePiSessionId = '';
+  assert.equal(check(), null);
+  activePiSessionId = 'pi-session-A';
+  assert.equal(check()?.sessionId, latestSaved.data.sessionId, 'positive control restored');
+
+  // cwd / promptHash / syncedTimestamp 불일치
+  assert.equal(check({ cwd: path.join(runtimeDir, 'other') }), null);
+  assert.equal(check({ promptHash: 'different-hash' }), null);
+  assert.equal(check({ priorMessages: [{ role: 'user', content: 'other', timestamp: 999999 }] }), null);
+
+  // /tree 되돌리기(파일 전체에 같은 AGY 세션의 더 최신 항목이 갈래 밖에 존재)
+  allEntries.push({ id: 'e-later-other-branch', type: 'custom', customType: AGY_SESSION_ENTRY_TYPE, data: { ...latestSaved.data } });
+  assert.equal(check(), null);
+  allEntries.pop();
+  assert.equal(check()?.sessionId, latestSaved.data.sessionId);
+
+  // branch_summary / compaction / {reset:true}
+  branchEntries.push({ id: 'e-bs', type: 'branch_summary', summary: '갈래 요약' });
+  assert.equal(check(), null);
+  branchEntries.pop();
+  assert.equal(check()?.sessionId, latestSaved.data.sessionId);
+
+  branchEntries.push({ id: 'e-compact', type: 'compaction', summary: '압축 요약' });
+  assert.equal(check(), null);
+  branchEntries.pop();
+  assert.equal(check()?.sessionId, latestSaved.data.sessionId);
+
+  branchEntries.push({ id: 'e-reset', type: 'custom', customType: AGY_SESSION_ENTRY_TYPE, data: { sessionId: latestSaved.data.sessionId, reset: true, reason: 'manual' } });
+  assert.equal(check(), null);
+  branchEntries.pop();
+  assert.equal(check()?.sessionId, latestSaved.data.sessionId);
+
+  // 5) 중단(aborted) 턴은 reset(dirty) 기록을 남겨 이후 재개 및 /tree 되돌리기 재개를 모두 차단한다.
+  const fourth = makeSession();
+  fourth.session.agent.state.messages = third.session.agent.state.messages.slice();
+  const b4 = { mcpServerSpec: { name: 'ade', command: 'node', args: [], env: [] }, toolsListCount: 0, close: async () => {} };
+  const c4 = makeClientFactory(b4, { simulateToolsList: true, stopReason: 'cancelled' });
+  const m4 = installAgyMain({
+    session: fourth.session, runtimeDir, cwd: runtimeDir, enabled: true, exe: () => 'agy.exe',
+    getTools: () => [], getSystemPromptAppend: () => 'STATIC_PROMPT',
+    clientFactory: c4.factory, bridgeFactory: async () => b4, refreshUsage: () => null,
+  });
+  await fourth.session.agent.runPromptMessages([{ role: 'user', content: '중단될 질문', timestamp: 400 }]);
+  await m4.dispose();
+  assert.equal(branchEntries.at(-1)?.data?.reset, true);
+  assert.equal(findResumableAgySession(fourth.session, { cwd: runtimeDir, promptHash, priorMessages: fourth.session.agent.state.messages }), null);
+  // /tree로 중단 턴 직전으로 되돌려도 allEntries에 같은 세션의 reset 항목이 남아 재개가 거부된다.
+  branchEntries.pop();
+  assert.equal(findResumableAgySession(fourth.session, { cwd: runtimeDir, promptHash, priorMessages: priorMsgs }), null);
 });

@@ -1,4 +1,4 @@
-// ADE는 보기만 하는 화면이다.
+// ADE는 모델에게 지시하거나 멈추게 하지 않는다(Pi 콘솔 이어가기 열기만 허용).
 // 화면 파일과 서버 경로에 모델에게 지시하거나 멈추게 하는 길이 없고, 구 화면 모듈 10개와 구 API 호출이 제거됐는지 검증한다.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,7 +15,7 @@ const sourceDir = fileURLToPath(new URL('../src/', import.meta.url));
 const screenFiles = fs.readdirSync(publicDir).filter(name => /\.(js|html)$/.test(name));
 
 test('no screen file calls removed or legacy routes, and all 10 retired frontend modules are gone', () => {
-  const allowedStaticPost = new Set(['/api/projects', '/api/providers/refresh', '/api/artifact/open', '/api/debug/client']);
+  const allowedStaticPost = new Set(['/api/projects', '/api/providers/refresh', '/api/artifact/open', '/api/debug/client', '/api/pi/resume']);
   const allowedDynamicPost = /^\/api\/threads\/\$\{[^}]+\}\/read$/;
   const removed = /\/api\/(team\/main|workers|broadcast|message|tools|triad|intake|pi\/surfaces|external|service\/stop|work-sessions|sessions)\b|\/(cancel|replace|run|capabilities)[`'"]/;
 

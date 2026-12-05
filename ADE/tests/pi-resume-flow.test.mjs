@@ -1,0 +1,428 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {chromium} from 'playwright';
+import {ModelRuntime} from '@earendil-works/pi-coding-agent';
+import {InMemoryCredentialStore} from '@earendil-works/pi-ai';
+import {createApp,sanitizeSurfaceLabel} from '../src/server.mjs';
+import {conversationKey} from '../src/state-db.mjs';
+import {connectPiMonitor} from '../src/pi-monitor-client.mjs';
+import {createPiHost} from '../src/pi-host.mjs';
+import {parsePiArgs,openLocalUrl} from '../src/pi-cli.mjs';
+import {sameFilePath} from '../src/pi-resume-guard.mjs';
+import {createPiRuntimeSwitch} from '../src/pi-runtime-switch.mjs';
+import {createProjectRouter} from '../src/pi-project-router.mjs';
+import {summarizeSessionFile,loadLocalProjectSessions} from '../src/pi-resume-preview.mjs';
+import {PiResumeSelector} from '../src/pi-resume-selector.mjs';
+import {fixtureProjects} from './fixtures/workspace.mjs';
+
+function writePiSession(runtimeDir,workerId,projectPath,id,{title='이전 지시 '+id,sessionName='',turns=1,time='2026-11-01T00:00:00.000Z',extraEntries=[]}={}){
+ const dir=path.join(runtimeDir,'pi',workerId,'sessions');
+ fs.mkdirSync(dir,{recursive:true});
+ const file=path.join(dir,id+'.jsonl');
+ const lines=[{type:'session',version:3,id,cwd:projectPath,timestamp:time}];
+ let prev=null;
+ for(let i=0;i<turns;i++){
+  const uId='u'+i,aId='a'+i,ts=new Date(Date.parse(time)+i*60000).toISOString();
+  const userText=i===0?title:`추가 지시 ${i+1}\n둘째 줄 내용\n셋째 줄 내용\n넷째 줄은 잘려야 함`;
+  lines.push({type:'message',id:uId,parentId:prev,timestamp:ts,message:{role:'user',content:[{type:'text',text:userText}],timestamp:Date.parse(ts)}});
+  lines.push({type:'message',id:aId,parentId:uId,timestamp:ts,message:{role:'assistant',content:[{type:'text',text:`응답 ${i+1} 본문입니다.`},{type:'toolCall',id:'tc'+i,name:'read',arguments:{path:'a.js'}}],api:'openai-responses',provider:'openai-codex',model:'gpt-6-astra',stopReason:'stop',usage:{input:1,output:1,totalTokens:2,cost:{input:0,output:0,total:0}},timestamp:Date.parse(ts)}});
+  prev=aId;
+ }
+ if(sessionName)lines.push({type:'session_info',id:'info1',parentId:prev,timestamp:time,name:sessionName});
+ for(const entry of extraEntries)lines.push(entry);
+ fs.writeFileSync(file,lines.map(item=>JSON.stringify(item)).join('\n')+'\n');
+ return {file,key:conversationKey(file)};
+}
+
+async function postJson(url,body){
+ const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+ return {status:res.status,body:await res.json()};
+}
+
+test('POST /api/pi/resume launches a new tab surface, focuses occupied sessions, propagates launch errors, and never runs a prompt',async t=>{
+ const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ade-resume-api-')));
+ const runtime=path.join(root,'runtime');
+ fs.mkdirSync(path.join(root,'projects','alpha'),{recursive:true});
+ fs.mkdirSync(path.join(root,'projects','beta'),{recursive:true});
+ const launches=[];let failNextLaunch=false;
+ const app=await createApp({
+  projects:fixtureProjects(root),runtime,port:0,
+  surfaceOptions:{
+   isAlive:async r=>r.pid===777&&r.startedAt==='alive-ts',
+   launch:async call=>{
+    launches.push(call);
+    if(failNextLaunch)throw Error('wt failed');
+   },
+  },
+ });
+ t.after(async()=>{await app.close();fs.rmSync(root,{recursive:true,force:true});});
+
+ const [alpha,beta]=app.library.list();
+ const mainAlpha=await app.team.main(alpha.id,'gpt');
+ const older=writePiSession(runtime,mainAlpha.id,alpha.path,'sess-old',{title:'오래된 작업',time:'2026-11-01T00:00:00.000Z'});
+ const newer=writePiSession(runtime,mainAlpha.id,alpha.path,'sess-new',{title:'최신 작업',sessionName:'이름 붙인 최신 세션',time:'2026-11-02T00:00:00.000Z'});
+ // mtime 순서를 분명히 구분한다.
+ fs.utimesSync(older.file,new Date('2026-11-01T00:00:00.000Z'),new Date('2026-11-01T00:00:00.000Z'));
+ fs.utimesSync(newer.file,new Date('2026-11-02T00:00:00.000Z'),new Date('2026-11-02T00:00:00.000Z'));
+
+ // 1) 카탈로그: session_info 이름 우선 + 메시지 수 + 프로젝트 정렬
+ const cat1=await (await fetch(app.url+'/api/pi/resume-catalog')).json();
+ assert.equal(cat1.projects[0].id,alpha.id);
+ assert.equal(cat1.projects[0].sessionCount,2);
+ assert.equal(cat1.projects[0].sessions[0].key,newer.key);
+ assert.equal(cat1.projects[0].sessions[0].title,'이름 붙인 최신 세션');
+ assert.equal(cat1.projects[0].sessions[0].messageCount,2);
+ assert.equal(cat1.projects[1].id,beta.id);
+ assert.equal(cat1.projects[1].sessionCount,0);
+
+ // 2) 프로젝트만 선택 → 가장 최근 Pi 세션으로 새 tab surface 실행
+ const resProj=await postJson(app.url+'/api/pi/resume',{projectId:alpha.id});
+ assert.equal(resProj.status,200);
+ assert.equal(resProj.body.action,'launched');
+ assert.equal(resProj.body.conversationKey,newer.key);
+ assert.equal(resProj.body.freshSession,false);
+ assert.ok(launches[0].args.includes('-ResumeKey'));
+ assert.ok(launches[0].args.includes(newer.key));
+
+ // 같은 세션이 막 launching 중이면 중복 실행 차단
+ const resDup=await postJson(app.url+'/api/pi/resume',{conversationKey:newer.key});
+ assert.equal(resDup.status,409);
+
+ // 3) 이전 Pi 세션이 없는 프로젝트(beta) → 새 세션으로 Pi 콘솔 실행
+ const resBeta=await postJson(app.url+'/api/pi/resume',{projectId:beta.id});
+ assert.equal(resBeta.status,200);
+ assert.equal(resBeta.body.action,'launched');
+ assert.equal(resBeta.body.conversationKey,null);
+ assert.equal(resBeta.body.freshSession,true);
+ assert.ok(!launches[1].args.includes('-ResumeKey'));
+
+ // 4) 실행 실패(status:'error')는 200이 아니라 502 오류로 전달
+ failNextLaunch=true;
+ const resErr=await postJson(app.url+'/api/pi/resume',{conversationKey:older.key});
+ assert.equal(resErr.status,502);
+ failNextLaunch=false;
+
+ // 5) 이미 살아있는 Pi 창이 점유한 세션을 요청하면 중복 실행 대신 focus
+ const conn=await app.externalBridge.connect({projectId:alpha.id,surfaceId:'surf-live',resumeKey:older.key});
+ assert.equal(conn.workerId,mainAlpha.id,'idle owner worker is reused to preserve AGY promptHash and avoid worker proliferation');
+ assert.equal(conn.sessionFile,fs.realpathSync(older.file));
+ fs.mkdirSync(path.join(runtime,'pi-surfaces'),{recursive:true});
+ fs.writeFileSync(path.join(runtime,'pi-surfaces','surf-live.json'),JSON.stringify({id:'surf-live',pid:777,startedAt:'alive-ts',status:'ready',projectId:alpha.id}));
+
+ const beforeLaunchCount=launches.length;
+ const resFocus=await postJson(app.url+'/api/pi/resume',{conversationKey:older.key});
+ assert.equal(resFocus.status,200);
+ assert.equal(resFocus.body.action,'focused');
+ assert.equal(launches.length,beforeLaunchCount+1);
+ assert.equal(launches.at(-1).action,'focus');
+
+ // 6) /new 대기(awaitingInstruction:true)로 session_ready가 오면 점유가 풀린다.
+ app.externalBridge.ingest(conn.connectionId,{event:{type:'session_ready',awaitingInstruction:true,sourceEventId:'ev-await',sourceEventSeq:1}});
+ assert.equal(app.workers.get(mainAlpha.id).sessionFile,null);
+
+ // 7) 점유 중인 세션에 다른 연결이 session_ready로 덮어쓰려 하면 409 거절, reserve_session도 409 거절,
+ //    그리고 기존에 같은 sessionFile을 가리키던 유휴 워커가 새로 attach할 때는 sessionFile이 비워져 이중 점유를 막는다.
+ app.externalBridge.ingest(conn.connectionId,{event:{type:'session_ready',sessionFile:older.file,sourceEventId:'ev-rehold',sourceEventSeq:2}});
+ const preExisting=await app.workers.create({projectId:alpha.id,provider:'gpt',model:'gpt-6-astra',role:'main',name:'Main surf-other'});
+ app.workers.update(preExisting,{surfaceId:'surf-other',sessionFile:older.file});
+ const conn2=await app.externalBridge.connect({projectId:alpha.id,surfaceId:'surf-other'});
+ assert.equal(conn2.workerId,preExisting.id);
+ assert.equal(conn2.sessionFile,null,'existing worker pointing at occupied session clears sessionFile on attach');
+ assert.throws(()=>app.externalBridge.ingest(conn2.connectionId,{event:{type:'session_ready',sessionFile:older.file,sourceEventId:'ev-steal',sourceEventSeq:1}}),error=>error.status===409&&error.code==='SESSION_ACTIVE');
+ await assert.rejects(()=>app.externalBridge.request(conn2.connectionId,{id:'req-rsv-fail',name:'reserve_session',args:{sessionFile:older.file}}),error=>error.status===409&&error.code==='SESSION_ACTIVE');
+
+ // 7b) 원 소유 워커(project.mainWorkerId)가 resume surface에 재사용 중이어도 기본 메인 Pi 창(surfaceId 없음) 연결이 막히지 않는다.
+ const mainWin=await app.externalBridge.connect({projectId:alpha.id});
+ assert.notEqual(mainWin.workerId,mainAlpha.id);
+ assert.equal(mainWin.sessionFile,undefined);
+ // reserve_session으로 비점유 세션(newer)을 원자적으로 예약하면 다른 연결의 attach가 즉시 거절된다.
+ const reserved=await app.externalBridge.request(mainWin.connectionId,{id:'req-rsv-ok',name:'reserve_session',args:{sessionFile:newer.file}});
+ assert.equal(reserved.reserved,true);
+ await assert.rejects(()=>app.externalBridge.connect({projectId:alpha.id,surfaceId:'surf-race',resumeKey:newer.key}),error=>error.status===409&&error.code==='SESSION_ACTIVE');
+
+ // 7c) 프로젝트 불일치 conversationKey는 400 거절
+ const resMismatch=await postJson(app.url+'/api/pi/resume',{projectId:beta.id,conversationKey:older.key});
+ assert.equal(resMismatch.status,400);
+
+ // 7d) 동시 POST /api/pi/resume 레이스: 하나만 실행되고 나머지 하나는 409 거절
+ const third=writePiSession(runtime,mainAlpha.id,alpha.path,'sess-race',{title:'레이스 테스트',time:'2026-11-03T00:00:00.000Z'});
+ const [raceA,raceB]=await Promise.all([
+  postJson(app.url+'/api/pi/resume',{conversationKey:third.key}),
+  postJson(app.url+'/api/pi/resume',{conversationKey:third.key}),
+ ]);
+ assert.deepEqual([raceA.status,raceB.status].sort(),[200,409]);
+
+ // 8) /api/pi/resume은 모델 실행(run_started)을 절대 일으키지 않는다.
+ assert.equal(app.store.history({}).filter(e=>e.type==='run_started').length,0);
+ await app.externalBridge.disconnect(mainWin.connectionId);
+ await app.externalBridge.disconnect(conn.connectionId);
+ await app.externalBridge.disconnect(conn2.connectionId);
+});
+
+test('parsePiArgs validates --resume-key and createPiHost throws when requireSessionFile target is missing',async t=>{
+ const validKey='a'.repeat(64);
+ assert.equal(parsePiArgs(['--resume-key',validKey]).resumeKey,validKey);
+ assert.throws(()=>parsePiArgs(['--resume-key','not-hex']),/Invalid resume key/);
+
+ const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ade-resume-req-')));
+ const runtime=path.join(root,'runtime');
+ fs.mkdirSync(path.join(root,'projects','one'),{recursive:true});
+ const app=await createApp({projects:fixtureProjects(root),runtime,port:0});
+ t.after(async()=>{await app.close();fs.rmSync(root,{recursive:true,force:true});});
+ const project=app.library.list()[0];
+ const monitor=await connectPiMonitor({runtimeDir:runtime,server:app.url,projectId:project.id});
+ t.after(()=>monitor.close());
+ const modelRuntime=await ModelRuntime.create({credentials:new InMemoryCredentialStore(),modelsPath:null,refreshOnCreate:false,allowModelNetwork:false});
+ await assert.rejects(
+  ()=>createPiHost({monitor,runtimeDir:runtime,requireSessionFile:true,modelRuntimeFactory:async()=>({modelRuntime,getModel:()=>modelRuntime.getModel('openai-codex','gpt-6-astra')})}),
+  /요청한 Pi 세션 파일을 찾을 수 없어/
+ );
+});
+
+test('createProjectRouter.resumeSession switches project & session via facade.replace and rolls back on error',async()=>{
+ const calls=[];let current={
+  monitor:{project:{id:'p1',name:'Alpha'},workerId:'w1',worker:{provider:'gpt',model:'gpt-6-astra'},surfaceId:'s1',flush:async()=>calls.push('flush1'),close:async()=>calls.push('closeMon1')},
+  host:{runtime:{id:'rt1',session:{model:{provider:'openai-codex',id:'gpt-6-astra'},thinkingLevel:'high'},setRebindSession(){},setBeforeSessionInvalidate(){},dispose:async()=>calls.push('dispose1')},close:async()=>calls.push('closeHost1'),notify:m=>calls.push('notify1:'+m)},
+ };
+ const facade=createPiRuntimeSwitch(current.host.runtime);
+ const rebinds=[];facade.setRebindSession(async s=>rebinds.push(s));facade.setBeforeSessionInvalidate(()=>calls.push('invalidate'));
+ const surfaceUpdates=[],titles=[];
+ const router=createProjectRouter({
+  getCurrent:()=>current,
+  setCurrent:next=>{current=next;},
+  facade,
+  connect:async args=>{calls.push(['connect',args.projectId,args.resumeKey]);return {project:{id:args.projectId,name:'Beta'},workerId:'w2',worker:{provider:'gpt',model:'gpt-6-astra'},sessionFile:'/tmp/s2.jsonl',surfaceId:'s1',flush:async()=>{},close:async()=>calls.push('closeMon2')};},
+  createHost:async args=>{calls.push(['createHost',args.requireSessionFile,args.freshSession]);return {runtime:{id:'rt2',session:{id:'s2',thinkingLevel:'high'},setRebindSession(){},setBeforeSessionInvalidate(){},dispose:async()=>calls.push('dispose2')},activate:async()=>calls.push('activate2'),close:async()=>calls.push('closeHost2'),notify:m=>calls.push('notify2:'+m)};},
+  surface:(st,ch)=>surfaceUpdates.push([st,ch]),
+  terminal:{projectName:'Alpha',setTitle:t=>titles.push(t)},
+ });
+
+ let drained=false;
+ await router.resumeSession({project:{id:'p2',name:'Beta'},session:{key:'b'.repeat(64),title:'베타 세션'},isBusy:()=>false,onAfterSwitch:()=>{drained=true;}});
+ assert.equal(current.monitor.project.id,'p2');
+ assert.equal(drained,true);
+ assert.deepEqual(titles,['Beta']);
+ assert.equal(surfaceUpdates.at(-1)[1].awaitingNewInstruction,false);
+ assert.ok(calls.includes('closeHost1')&&calls.includes('dispose1')&&calls.includes('activate2'));
+ assert.equal(rebinds.at(-1).id,'s2');
+ assert.equal(router.busy,false);
+
+ // 전환 중 activate 실패 시 이전 런타임으로 안전 복원 + finally에서 onAfterSwitch 드레인
+ let drainedOnFail=false;
+ const rollbackRouter=createProjectRouter({
+  getCurrent:()=>current,
+  setCurrent:next=>{current=next;},
+  facade,
+  connect:async args=>({project:{id:args.projectId,name:'Gamma'},workerId:'w3',worker:{provider:'gpt',model:'gpt-6-astra'},sessionFile:'/tmp/s3.jsonl',surfaceId:'s1',flush:async()=>{},close:async()=>calls.push('closeMon3')}),
+  createHost:async()=>({runtime:{id:'rt3',session:{id:'s3',thinkingLevel:'high'},setRebindSession(){},setBeforeSessionInvalidate(){},dispose:async()=>calls.push('dispose3')},activate:async()=>{throw Error('activate failed');},close:async()=>calls.push('closeHost3'),notify(){}}),
+  surface(){},
+  terminal:{projectName:'Beta',setTitle(){}},
+ });
+ await assert.rejects(()=>rollbackRouter.resumeSession({project:{id:'p3',name:'Gamma'},session:{key:'c'.repeat(64),title:'감마'},isBusy:()=>false,onAfterSwitch:()=>{drainedOnFail=true;}}),/activate failed/);
+ assert.equal(current.monitor.project.id,'p2');
+ assert.equal(rebinds.at(-1).id,'s2');
+ assert.equal(drainedOnFail,true);
+ assert.ok(calls.includes('closeHost3')&&calls.includes('dispose3'));
+ assert.equal(rollbackRouter.busy,false);
+
+ // connect/createHost 이후 replace 직전에 작업이 시작됐으면 전환하지 않고 롤백
+ let busyCalls=0;
+ const busyMidRouter=createProjectRouter({
+  getCurrent:()=>current,
+  setCurrent:next=>{current=next;},
+  facade,
+  connect:async args=>({project:{id:args.projectId,name:'Delta'},workerId:'w4',worker:{provider:'gpt',model:'gpt-6-astra'},sessionFile:'/tmp/s4.jsonl',surfaceId:'s1',flush:async()=>{},close:async()=>calls.push('closeMon4')}),
+  createHost:async()=>({runtime:{id:'rt4',session:{id:'s4',thinkingLevel:'high'},setRebindSession(){},setBeforeSessionInvalidate(){},dispose:async()=>calls.push('dispose4')},activate:async()=>calls.push('activate4'),close:async()=>calls.push('closeHost4'),notify(){}}),
+  surface(){},
+  terminal:{projectName:'Beta',setTitle(){}},
+ });
+ await assert.rejects(()=>busyMidRouter.resumeSession({project:{id:'p4',name:'Delta'},session:{key:'d'.repeat(64),title:'델타'},isBusy:()=>++busyCalls>1}),/작업이 진행 중/);
+ assert.equal(current.monitor.project.id,'p2');
+ assert.ok(!calls.includes('activate4'));
+ assert.ok(calls.includes('closeHost4')&&calls.includes('dispose4'));
+});
+
+test('helpers sanitize labels, strip terminal control sequences, handle missing sameFilePath, and preserve & in Windows URLs',()=>{
+ // sanitizeSurfaceLabel: 제어문자·따옴표·세미콜론·선두 대시 제거 + 서로게이트 쌍 안전 절단
+ assert.equal(sanitizeSurfaceLabel('---"hello";`world`\n'), 'hello world');
+ const emojiLabel=sanitizeSurfaceLabel('🎉'.repeat(90));
+ assert.equal([...emojiLabel].length,80);
+ assert.ok(!/[\uD800-\uDFFF]/.test(emojiLabel.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g,'')),'no broken surrogate pair');
+
+ // sameFilePath: 존재하지 않는 경로에서도 예외 없이 비교
+ assert.equal(sameFilePath('C:/nonexistent/dir/a.jsonl','C:\\nonexistent\\dir\\a.jsonl'),true);
+ assert.equal(sameFilePath('C:/nonexistent/a.jsonl','C:/nonexistent/b.jsonl'),false);
+
+ // openLocalUrl: Windows에서 cmd /c start 대신 rundll32 FileProtocolHandler로 '&' 포함 쿼리 보존
+ const spawned=[];
+ const targetUrl='http://127.0.0.1:47950/monitor.html?project=p1&session='+'a'.repeat(64)+'&tab=conversation';
+ openLocalUrl(targetUrl,{platform:'win32',spawnProcess:(cmd,args)=>{spawned.push({cmd,args});return {unref(){}};}});
+ assert.equal(spawned[0].cmd,'rundll32.exe');
+ assert.deepEqual(spawned[0].args,['url.dll,FileProtocolHandler',targetUrl]);
+ assert.throws(()=>openLocalUrl('https://evil.example/a',{spawnProcess(){}}),/로컬 ADE 주소/);
+});
+
+test('summarizeSessionFile produces concise previews, omits middle of long sessions, and offline loader reads local sessions',t=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'ade-resume-preview-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const runtime=path.join(root,'runtime'),projDir=path.join(root,'proj');
+ fs.mkdirSync(projDir,{recursive:true});
+ const {file}=writePiSession(runtime,'w-main',projDir,'long-sess',{
+  title:'첫 번째 질문입니다',
+  sessionName:'긴 작업 세션',
+  turns:22,
+  extraEntries:[{type:'compaction',timestamp:'2026-11-01T01:00:00.000Z'}],
+ });
+ const summary=summarizeSessionFile(file,{headTurns:2,tailTurns:6,maxLinesPerTurn:2,maxCharsPerTurn:60});
+ assert.equal(summary.title,'긴 작업 세션');
+ assert.equal(summary.totalTurns,44);
+ assert.ok(summary.items.some(i=>i.kind==='omitted'&&i.count>0));
+ assert.ok(summary.items.some(i=>i.kind==='compaction'));
+ const userItem=summary.items.find(i=>i.kind==='turn'&&i.role==='user');
+ assert.ok(userItem.lines.length<=2);
+ const asstItem=summary.items.find(i=>i.kind==='turn'&&i.role==='assistant');
+ assert.ok(asstItem.badges.includes('도구 1건'));
+
+ // 제어문자(ESC/OSC)가 제목·본문에 있어도 TUI 출력에서 제거된다.
+ const evil=writePiSession(runtime,'w-main',projDir,'evil-ctrl',{title:'정상\x1b]0;악성제목\x07제목\x1b[31m끝',turns:1});
+ const evilSummary=summarizeSessionFile(evil.file);
+ assert.equal(evilSummary.title.includes('\x1b'),false);
+ assert.match(evilSummary.title,/정상제목끝/);
+
+ const local=loadLocalProjectSessions({runtimeDir:runtime,project:{id:'p1',name:'Proj',path:projDir},workerId:'w-main'});
+ assert.equal(local.offline,true);
+ assert.equal(local.projects[0].sessionCount,2);
+ assert.ok(local.projects[0].sessions.some(s=>s.title==='긴 작업 세션'));
+});
+
+test('PiResumeSelector navigates projects -> sessions -> short log preview -> resume with search and guards',async()=>{
+ const selected=[],opened=[],cancelled=[];
+ const projects=[
+  {id:'p1',name:'ADE-next',path:'/p/ade',sessionCount:2,lastUpdatedAt:Date.now()-60000,sessions:[
+   {key:'1'.repeat(64),file:'/p/ade/cur.jsonl',title:'현재 대화',updatedAt:Date.now()-60000,messageCount:4,active:true},
+   {key:'2'.repeat(64),file:'/p/ade/other.jsonl',title:'다른 창 대화',updatedAt:Date.now()-120000,messageCount:6,active:true},
+  ]},
+  {id:'p2',name:'SampleApp',path:'/p/sample',sessionCount:1,lastUpdatedAt:Date.now()-300000,sessions:[
+   {key:'3'.repeat(64),file:'/p/sample/s1.jsonl',title:'샘플 이미지 생성 작업',updatedAt:Date.now()-300000,messageCount:10,active:false},
+  ]},
+  {id:'p3',name:'EmptyProj',path:'/p/empty',sessionCount:0,lastUpdatedAt:0,sessions:[]},
+ ];
+ const selector=new PiResumeSelector({
+  loadCatalog:async()=>({projects}),
+  loadPreview:async()=>({title:'샘플 이미지 생성 작업',totalTurns:2,shownTurns:2,updatedAt:Date.now(),items:[{kind:'turn',role:'user',at:Date.now(),lines:['샘플 이미지 12장 생성'],badges:[]},{kind:'turn',role:'assistant',at:Date.now(),lines:['생성을 시작합니다.'],badges:['도구 1건']}]}),
+  currentProjectId:'p1',
+  currentSessionFile:'/p/ade/cur.jsonl',
+  onSelect:item=>selected.push(item),
+  onOpenInAde:item=>opened.push(item),
+  onCancel:reason=>cancelled.push(reason),
+ });
+ await new Promise(resolve=>setTimeout(resolve,10));
+ assert.equal(selector.view,'projects');
+ assert.equal(selector.projectIndex,0);
+ assert.match(selector.render(100).join('\n'),/ADE-next/);
+
+ // 빈 프로젝트 선택 시 경고만 띄우고 목록 유지
+ selector.projectIndex=2;
+ selector.handleInput('\r');
+ assert.equal(selector.view,'projects');
+ assert.match(selector.statusMessage,/저장된 Pi 세션이 없습니다/);
+
+ // 검색어로 SampleApp 필터링 후 Enter → 세션 목록 진입
+ for(const ch of 'Sample')selector.handleInput(ch);
+ assert.equal(selector.filteredProjects.length,1);
+ selector.handleInput('\r');
+ assert.equal(selector.view,'sessions');
+ assert.equal(selector.selectedProject.id,'p2');
+
+ // Tab으로 짧은 로그 미리보기 진입
+ selector.handleInput('\t');
+ await new Promise(resolve=>setTimeout(resolve,10));
+ assert.equal(selector.view,'preview');
+ const previewOut=selector.render(100).join('\n');
+ assert.match(previewOut,/샘플 이미지 12장 생성/);
+ assert.match(previewOut,/도구 1건/);
+
+ // o 키로 ADE 브라우저 열기
+ selector.handleInput('o');
+ assert.equal(opened.length,1);
+ assert.equal(opened[0].session.key,'3'.repeat(64));
+
+ // Esc로 세션 목록 복귀 후 다시 Esc로 프로젝트 목록 복귀
+ selector.handleInput('\x1b');
+ assert.equal(selector.view,'sessions');
+ selector.handleInput('\x1b');
+ assert.equal(selector.view,'projects');
+
+ // ADE-next 진입 → 다른 창 사용 중인 세션은 Enter 시 경고 후 유지
+ selector.projectIndex=0;
+ selector.handleInput('\r');
+ selector.handleInput('\x1b[B'); // down -> other.jsonl (active)
+ selector.handleInput('\r');
+ assert.equal(selected.length,0);
+ assert.match(selector.statusMessage,/다른 Pi 창에서 사용 중/);
+
+ // 현재 세션 Enter 시 안내와 함께 닫기
+ selector.handleInput('\x1b[A'); // up -> cur.jsonl (current)
+ selector.handleInput('\r');
+ assert.equal(cancelled.length,1);
+ assert.match(cancelled[0],/현재 세션/);
+
+ // Photobooth 세션 Enter 시 onSelect 호출
+ selector.backToProjects();
+ selector.projectIndex=1;
+ selector.handleInput('\r');
+ selector.handleInput('\r');
+ assert.equal(selected.length,1);
+ assert.equal(selected[0].project.id,'p2');
+ assert.equal(selected[0].session.key,'3'.repeat(64));
+});
+
+test('monitor.html shows project & session resume buttons and posts to /api/pi/resume',async t=>{
+ const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ade-resume-ui-')));
+ const runtime=path.join(root,'runtime');
+ const projDir=path.join(root,'projects','AdeUi');
+ fs.mkdirSync(projDir,{recursive:true});
+ fs.writeFileSync(path.join(projDir,'readme.md'),'# Hello\n');
+ const launches=[];
+ const app=await createApp({
+  projects:fixtureProjects(root),runtime,port:0,
+  surfaceOptions:{isAlive:async()=>false,launch:async call=>{launches.push(call);}},
+ });
+ const browser=await chromium.launch({headless:true});
+ t.after(async()=>{await browser.close();await app.close();fs.rmSync(root,{recursive:true,force:true});});
+
+ const project=app.library.list()[0];
+ const mainW=await app.team.main(project.id,'gpt');
+ const sess=writePiSession(runtime,mainW.id,project.path,'ui-sess-1',{title:'UI 이어가기 확인'});
+ app.store.db.putRun({
+  id:'run:'+mainW.id+':r1',kind:'instruction',projectId:project.id,workerId:mainW.id,runId:'r1',
+  conversationId:sess.key,purpose:'UI 이어가기 확인',status:'completed',provider:'gpt',model:'gpt-6-astra',
+  thinkingLevel:'high',lastResponse:'완료했습니다.',startedAt:new Date().toISOString(),
+ });
+
+ const page=await browser.newPage({viewport:{width:1424,height:901}});
+ const errors=[];page.on('pageerror',e=>errors.push(e.message));
+ await page.goto(`${app.url}/monitor.html?project=${encodeURIComponent(project.id)}`);
+ await page.locator('#project-resume').waitFor({state:'visible'});
+ await page.locator('#session-resume').waitFor({state:'visible'});
+
+ // 세션 이어가기 클릭 → POST /api/pi/resume 호출 및 토스트 표시
+ const [req1]=await Promise.all([
+  page.waitForRequest(req=>req.url().endsWith('/api/pi/resume')&&req.method()==='POST'),
+  page.locator('#session-resume').click(),
+ ]);
+ assert.deepEqual(JSON.parse(req1.postData()),{projectId:project.id,conversationKey:sess.key});
+ await page.locator('#notice').waitFor({state:'visible'});
+ assert.match(await page.locator('#notice').textContent(),/새 Pi 콘솔/);
+
+ // 단독 파일 보기로 전환하면 세션 이어가기 버튼 숨김
+ await page.locator('#mode-files').click();
+ await page.locator('[data-file="readme.md"]').click();
+ await page.locator('#preview').waitFor({state:'visible'});
+ assert.equal(await page.locator('#session-resume').isVisible(),false);
+ assert.equal(await page.locator('#project-resume').isVisible(),true);
+ assert.deepEqual(errors,[]);
+});

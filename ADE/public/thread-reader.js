@@ -55,6 +55,7 @@ function rawJson(value) {
 export function createThreadReader({
   readerEl,
   titleEl,
+  resumeBtnEl,
   metaEl,
   participantsBarEl,
   participantChipsEl,
@@ -79,6 +80,7 @@ export function createThreadReader({
   onOpenArtifact,
   onOpenFileLink,
   onCloseFile,
+  onResumeSession,
   onNotice,
 }) {
   let detail = null;
@@ -331,6 +333,13 @@ export function createThreadReader({
   });
 
   compareBtnEl.addEventListener('click', () => onToggleCompare?.());
+  resumeBtnEl?.addEventListener('click', () => {
+    if (!detail?.conversation?.resumable || !detail.conversation?.key) return;
+    onResumeSession?.({
+      projectId: detail.conversation.projectId || detail.thread?.projectId || undefined,
+      conversationKey: detail.conversation.key,
+    });
+  });
 
   tabsEl.addEventListener('click', event => {
     const btn = event.target.closest('.r-tab[data-tab]');
@@ -345,6 +354,7 @@ export function createThreadReader({
   function renderHeader(now = Date.now()) {
     if (standaloneFile) {
       setText(titleEl, standaloneFile.name || standaloneFile.path || '파일 미리보기');
+      if (resumeBtnEl) resumeBtnEl.hidden = true;
       const pName = projectNameOf(standaloneFile.projectId);
       setText(metaEl, [pName, standaloneFile.path].filter(Boolean).join(' · '));
       participantsBarEl.hidden = true;
@@ -354,6 +364,7 @@ export function createThreadReader({
     tabsEl.hidden = false;
     if (!detail?.thread) {
       setText(titleEl, '지시를 선택하면 상세 내용이 표시됩니다');
+      if (resumeBtnEl) resumeBtnEl.hidden = true;
       setText(metaEl, '');
       participantsBarEl.hidden = true;
       setText(tabCountToolsEl, '');
@@ -365,6 +376,14 @@ export function createThreadReader({
     const thread = detail.thread;
     const p = activeParticipant();
     setText(titleEl, thread.title || (thread.kind === 'conversation' ? '이전 대화' : '지시 준비 중'));
+    if (resumeBtnEl) {
+      const canResume = Boolean(detail.conversation?.resumable && detail.conversation?.key);
+      resumeBtnEl.hidden = !canResume;
+      if (canResume) {
+        const convLabel = detail.conversation.title || thread.title || '선택한 세션';
+        resumeBtnEl.title = `새 Pi 콘솔에서 이어가기 · ${convLabel}`;
+      }
+    }
 
     const metaParts = [];
     if (p) {

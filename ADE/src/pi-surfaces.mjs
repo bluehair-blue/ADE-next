@@ -6,7 +6,8 @@ import {promisify} from 'node:util';
 const execute=promisify(execFile);
 const powershell=path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
 const validId=id=>typeof id==='string'&&/^[a-zA-Z0-9_-]{1,64}$/.test(id);
-const publicKeys=['id','label','layout','projectId','provider','model','thinkingLevel','status','createdAt','updatedAt','monitorUrl','workerId','error','awaitingNewInstruction'];
+const validResumeKey=key=>typeof key==='string'&&/^[a-f0-9]{64}$/.test(key);
+const publicKeys=['id','label','layout','projectId','resumeKey','provider','model','thinkingLevel','status','createdAt','updatedAt','monitorUrl','workerId','error','awaitingNewInstruction'];
 async function read(file){try{return JSON.parse(await fs.readFile(file,'utf8'));}catch(e){if(e.code==='ENOENT')return null;throw e;}}
 let processSnapshot=null, snapshotExpires=0;
 async function alive(record){
@@ -40,19 +41,20 @@ export class PiSurfaces {
   const args=['-NoLogo','-NoProfile','-File',path.join(this.appRoot,'scripts','Start-PiSurface.ps1'),'-AppRoot',this.appRoot,'-Runtime',this.runtime,'-Server',server,'-Node',this.node];
   if(record.id!=='main')args.push('-SurfaceId',record.id);
   if(action==='focus')args.push('-Focus');
-  else {args.push('-Layout',record.layout,'-LaunchToken',record.launchToken);for(const [key,flag] of [['projectId','Project'],['provider','Provider'],['model','Model'],['thinkingLevel','Thinking'],['label','Label']])if(record[key])args.push('-'+flag,record[key]);}
+  else {args.push('-Layout',record.layout,'-LaunchToken',record.launchToken);for(const [key,flag] of [['projectId','Project'],['resumeKey','ResumeKey'],['provider','Provider'],['model','Model'],['thinkingLevel','Thinking'],['label','Label']])if(record[key])args.push('-'+flag,record[key]);}
   return args;
  }
  async create(spec={}){
   if(!validId(spec.id)||spec.id==='main')throw Error('Invalid surface ID (main is reserved).');
   if(!['right','down','tab'].includes(spec.layout))throw Error('Layout must be right, down, or tab.');
   if(spec.projectId!==undefined&&!validId(spec.projectId))throw Error('Invalid project ID.');
+  if(spec.resumeKey!==undefined&&!validResumeKey(spec.resumeKey))throw Error('Invalid resume key.');
   if(spec.provider!==undefined&&!/^[a-zA-Z0-9_-]{1,40}$/.test(String(spec.provider)))throw Error('Invalid provider.');
   if(spec.thinkingLevel!==undefined&&!['off','minimal','low','medium','high','xhigh','max'].includes(spec.thinkingLevel))throw Error('Invalid thinking level.');
   for(const key of ['label','model'])if(spec[key]!==undefined&&(typeof spec[key]!=='string'||!spec[key].length||spec[key].length>160||/[\x00-\x1f";`]/.test(spec[key])||spec[key].startsWith('-')))throw Error('Invalid '+key+'.');
   const file=this.file(spec.id);await fs.mkdir(path.dirname(file),{recursive:true});
   const record={id:spec.id,layout:spec.layout,status:'launching',createdAt:new Date().toISOString(),launchToken:randomUUID()};
-  for(const key of ['projectId','provider','model','thinkingLevel','label'])if(spec[key]!==undefined)record[key]=spec[key];
+  for(const key of ['projectId','resumeKey','provider','model','thinkingLevel','label'])if(spec[key]!==undefined)record[key]=spec[key];
   try{await fs.writeFile(file,JSON.stringify(record),{flag:'wx'});}catch(e){if(e.code==='EEXIST'){// Another request owns this receipt; never replay a launch.
    let existing;for(let attempt=0;attempt<5;attempt++){try{existing=await read(file);break;}catch(error){if(!(error instanceof SyntaxError))throw error;await new Promise(resolve=>setTimeout(resolve,10));}}if(!existing)throw Error('Surface launch receipt is not readable; inspect the existing launch before retrying.');return this.view(existing);
   }throw e;}

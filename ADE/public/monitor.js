@@ -149,9 +149,23 @@ function closeFileView() {
   else void selectThread(state.selectedId, { manual: false, pushUrl: false });
 }
 
+async function resumeInPi(payload, buttonEl) {
+  if (!payload || buttonEl?.disabled) return;
+  if (buttonEl) buttonEl.disabled = true;
+  try {
+    const result = await postJson('/api/pi/resume', payload);
+    notice(result.message || (result.action === 'focused' ? '이미 열려 있는 Pi 콘솔 창을 앞으로 가져왔습니다.' : '새 Pi 콘솔에서 작업을 이어갑니다.'));
+  } catch (err) {
+    notice(err.message, true);
+  } finally {
+    if (buttonEl) buttonEl.disabled = false;
+  }
+}
+
 const reader = createThreadReader({
   readerEl: $('#session-reader'),
   titleEl: $('#reader-title'),
+  resumeBtnEl: $('#session-resume'),
   metaEl: $('#reader-meta'),
   participantsBarEl: $('#participants-bar'),
   participantChipsEl: $('#participant-chips'),
@@ -189,6 +203,7 @@ const reader = createThreadReader({
   onOpenArtifact: openArtifactOnServer,
   onOpenFileLink: openFileOnServer,
   onCloseFile: closeFileView,
+  onResumeSession: target => void resumeInPi(target, $('#session-resume')),
   onNotice: notice,
 });
 
@@ -268,10 +283,15 @@ function renderHeader() {
   const proj = state.projects.find(p => p.id === state.projectId);
   const nameEl = $('#project-name');
   const pickerEl = $('#project-picker');
+  const resumeBtn = $('#project-resume');
   const label = proj ? proj.name : '모든 프로젝트';
   if (nameEl.textContent !== label) nameEl.textContent = label;
   pickerEl.title = proj?.path || state.libraryRoot || '모든 프로젝트의 지시를 함께 봅니다';
   nameEl.title = proj?.path || '';
+  if (resumeBtn) {
+    resumeBtn.hidden = !proj;
+    if (proj) resumeBtn.title = `${proj.name}의 최근 작업을 새 Pi 콘솔에서 이어가기`;
+  }
   renderProjectMenu();
 }
 
@@ -870,6 +890,9 @@ function connectEvents() {
 
 // ── UI 이벤트 연결 ──
 $('#theme-toggle').onclick = toggleTheme;
+$('#project-resume').onclick = () => {
+  if (state.projectId) void resumeInPi({ projectId: state.projectId }, $('#project-resume'));
+};
 
 const projectPicker = $('#project-picker');
 const projectMenu = $('#project-menu');

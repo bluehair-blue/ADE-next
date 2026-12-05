@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {defaultSelection,requireSelection} from './connections.mjs';
+import {attachResumeWorkers,findSessionOccupant,sameFilePath,validateResumeFile} from './pi-resume-guard.mjs';
 const hash=value=>crypto.createHash('sha256').update(String(value)).digest('hex');
 const atomic=(file,value)=>{const temp=file+'.tmp';fs.writeFileSync(temp,JSON.stringify(value));fs.renameSync(temp,file);};
 const receipt=(c,kind,id)=>path.join(c.directory,kind,hash(id)+'.json');
@@ -13,10 +14,24 @@ const problem = (message, status = 409) => Object.assign(Error(message), { statu
 
 /** External Pi sessions use the same Workers event reducer and Team state writer. */
 export class ExternalBridge {
-  constructor({ workers, store, library, team, isAlive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } } }) { Object.assign(this, { workers, store, library, team, isAlive }); this.connections = new Map(); this.connecting = Promise.resolve(); this.liveness = setInterval(() => { void this.checkConnections().catch(error => this.store.event('bridge_error', { error: error.message })); }, 5000); this.liveness.unref(); }
+  constructor({ workers, store, library, team, resolveConversation = null, isAlive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } } }) { Object.assign(this, { workers, store, library, team, resolveConversation, isAlive }); this.connections = new Map(); this.connecting = Promise.resolve(); this.liveness = setInterval(() => { void this.checkConnections().catch(error => this.store.event('bridge_error', { error: error.message })); }, 5000); this.liveness.unref(); }
   connect(args = {}) { const next = this.connecting.then(() => this.attach(args)); this.connecting = next.then(() => {}, () => {}); return next; }
-  async attach({ projectId, provider, sessionId, model, thinkingLevel, pid, surfaceId } = {}) {
+  findSessionConnection(sessionFile, { exceptConnectionId, exceptWorkerId } = {}) {
+    if (!sessionFile) return null;
+    for (const c of this.connections.values()) {
+      if (c.id === exceptConnectionId || c.worker.id === exceptWorkerId) continue;
+      if (c.worker.sessionFile && sameFilePath(c.worker.sessionFile, sessionFile)) return c;
+    }
+    return null;
+  }
+  isWorkerIdle(worker) {
+    if (!worker) return false;
+    if (this.workers.children.has(worker.id) || this.workers.launching.has(worker.id) || busy.has(worker.status)) return false;
+    return ![...this.connections.values()].some(c => c.worker.id === worker.id);
+  }
+  async attach({ projectId, provider, sessionId, model, thinkingLevel, pid, surfaceId, resumeKey } = {}) {
     if (surfaceId !== undefined && (typeof surfaceId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(surfaceId))) throw problem('Invalid surface id', 400);
+    if (resumeKey !== undefined && (typeof resumeKey !== 'string' || !/^[a-f0-9]{64}$/.test(resumeKey))) throw problem('Invalid resume key', 400);
     if (thinkingLevel !== undefined && !['off','minimal','low','medium','high','xhigh','max'].includes(thinkingLevel)) throw problem('Invalid thinking level', 400);
     if (pid != null && (!Number.isInteger(pid) || pid <= 0)) throw problem('Invalid Pi process id', 400);
     if (!projectId) {
@@ -30,28 +45,68 @@ export class ExternalBridge {
       if (sessionId && attached.sessionId === sessionId && (!attached.pid || attached.pid===pid) && (!provider || attached.worker.provider === provider)) return this.description(attached);
       throw problem('이 프로젝트의 Pi 지시 창이 이미 연결되어 있습니다.');
     }
-    const current = this.store.state.workers.find(w => surfaceId ? w.projectId === projectId && w.surfaceId === surfaceId && w.role === 'main' : w.id === project.mainWorkerId);
+    // 이어가기(resumeKey)는 워커를 만들거나 상태를 바꾸기 전에 대화 존재·안전 경계·점유를 먼저 확인한다.
+    let resolvedResume = null;
+    if (resumeKey) {
+      if (!this.resolveConversation) throw problem('이 서버는 대화 키로 이어가기를 지원하지 않습니다.', 501);
+      const target = this.resolveConversation(resumeKey, { projects: this.library.list(), workers: this.store.state.workers });
+      if (!target?.file) throw problem('이어갈 Pi 대화를 찾을 수 없습니다.', 404);
+      const guardedProject = attachResumeWorkers([project], this.store.state.workers)[0];
+      let verified;
+      try { verified = validateResumeFile({ runtimeDir: this.workers.runtimeDir, project: guardedProject, sessionFile: target.file }); }
+      catch (error) { throw problem(error.message, 400); }
+      const activeConn = this.findSessionConnection(verified.file);
+      const occupant = activeConn ? activeConn.worker : findSessionOccupant(guardedProject.resumeWorkers, verified.file);
+      if (occupant) {
+        const activeSurfaceId = activeConn ? (activeConn.surfaceId || 'main') : (occupant.activeSurfaceId || occupant.surfaceId || 'main');
+        throw Object.assign(problem('다른 Pi 창에서 사용 중인 대화입니다. 해당 창에서 이어서 진행하세요.', 409), { code: 'SESSION_ACTIVE', surfaceId: activeSurfaceId });
+      }
+      resolvedResume = { file: verified.file, owner: verified.owner };
+    }
+    const projectMains = this.store.state.workers.filter(w => w.projectId === projectId && w.role === 'main');
+    const ownerCandidate = resolvedResume ? projectMains.find(w => w.id === resolvedResume.owner && this.isWorkerIdle(w)) : null;
+    const surfaceCandidate = surfaceId ? projectMains.find(w => w.surfaceId === surfaceId) : null;
+    const current = resolvedResume
+      ? ownerCandidate
+      : this.store.state.workers.find(w => surfaceId ? w.projectId === projectId && w.surfaceId === surfaceId && w.role === 'main' : w.id === project.mainWorkerId);
     // 기록의 연결이 지금 설정에 없으면(이름을 바꿨거나 지웠으면) 기본 연결로 연다.
     const kept = current && this.workers.providers.some(p => p.id === current.provider) ? current.provider : undefined;
     const defaultMain = defaultSelection('main', this.workers.providers);
     const spec = provider || kept ? null : requireSelection('main', this.workers.providers), selected = provider || kept || spec.connection;
     const defaultThinking = selected === defaultMain?.connection ? defaultMain?.thinkingLevel : undefined;
     const initialThinking = thinkingLevel ?? spec?.thinkingLevel ?? defaultThinking ?? 'medium';
-    const worker = surfaceId ? current || await this.workers.create({ projectId, provider: selected, model: model ?? spec?.model, thinkingLevel: initialThinking, role: 'main', name: 'Main '+surfaceId }) : await this.team.main(projectId, selected);
+    let worker;
+    if (resolvedResume) {
+      worker = ownerCandidate || await this.workers.create({ projectId, provider: selected, model: model ?? spec?.model, thinkingLevel: initialThinking, role: 'main', name: surfaceId ? 'Main ' + surfaceId : 'Main' });
+    } else if (surfaceId) {
+      worker = current || await this.workers.create({ projectId, provider: selected, model: model ?? spec?.model, thinkingLevel: initialThinking, role: 'main', name: 'Main '+surfaceId });
+    } else {
+      const primary = await this.team.main(projectId, selected);
+      const heldByOtherSurface = [...this.connections.values()].some(c => c.worker.id === primary.id && c.surfaceId !== surfaceId);
+      worker = heldByOtherSurface
+        ? (projectMains.find(w => w.id !== primary.id && this.isWorkerIdle(w)) || await this.workers.create({ projectId, provider: selected, model: model ?? spec?.model, thinkingLevel: initialThinking, role: 'main', name: 'Main' }))
+        : primary;
+    }
     const existing = [...this.connections.values()].find(c => c.worker.id === worker.id);
     if (existing) {
       if (sessionId && existing.sessionId === sessionId && (!existing.pid || existing.pid===pid)) return this.description(existing);
       throw problem('이 프로젝트의 Pi 지시 창이 이미 연결되어 있습니다.');
     }
     if (this.workers.children.has(worker.id) || this.workers.launching.has(worker.id) || busy.has(worker.status)) throw problem('이미 실행 중인 메인 워커에 Pi를 중복 연결할 수 없습니다.');
-    if (surfaceId) this.workers.update(worker, { surfaceId, provider: selected });
+    // 다른 Pi 창이 이미 이 워커의 이전 sessionFile을 쓰고 있으면 중복 점유를 막기 위해 비우고 새 세션으로 시작한다.
+    let sessionFileUpdate;
+    if (resolvedResume) sessionFileUpdate = { sessionFile: resolvedResume.file };
+    else if (worker.sessionFile && (this.findSessionConnection(worker.sessionFile, { exceptWorkerId: worker.id }) || findSessionOccupant(projectMains, worker.sessionFile, { ownWorkerId: worker.id }))) {
+      sessionFileUpdate = { sessionFile: null };
+    }
+    if (surfaceId && !resolvedResume) this.workers.update(worker, { surfaceId, provider: selected });
     const connection = { id: crypto.randomBytes(24).toString('hex'), worker, project, sessionId, pid, surfaceId, seq: 0, events: new Set(), lastSourceEventSeq:0, requests: new Map(), response: null };
     connection.directory=path.join(this.workers.runtimeDir,'external-bridge',connection.id);for(const name of ['commands','events','requests','cancelled'])fs.mkdirSync(path.join(connection.directory,name),{recursive:true});
     const transport = { send: message => this.enqueue(connection, message), isAlive: () => this.connections.get(connection.id) === connection, forceStop() {}, close: async () => {} };
     const state = { transport, external: true, teamControllers: new Map(), resolve() {}, reject() {} }; state.ready = Promise.resolve(state); connection.state = state;
     this.connections.set(connection.id, connection); this.workers.children.set(worker.id, state);
     const effectiveThinking = thinkingLevel ?? defaultThinking ?? worker.thinkingLevel ?? 'medium';
-    this.workers.update(worker, { external: true, externalConnected: true, status: 'idle', retry: null, thinkingLevel: effectiveThinking, ...(model ? { model } : {}) });
+    this.workers.update(worker, { external: true, externalConnected: true, activeSurfaceId: surfaceId || 'main', status: 'idle', retry: null, thinkingLevel: effectiveThinking, ...(provider ? { provider: selected } : {}), ...(model ? { model } : {}), ...(sessionFileUpdate || {}) });
     return this.description(connection);
   }
   // capabilities.triad: 이 서버가 협의 이벤트(triad, purpose)와 주목도·모델 선택을 받는다는 표시.
@@ -83,7 +138,14 @@ export class ExternalBridge {
       if(sequenced&&e.sourceEventSeq<=c.lastSourceEventSeq)continue;
       if (eventId && (c.events.has(hash(eventId))||(!sequenced&&fs.existsSync(receipt(c,'events',eventId))))) {this.store.debug?.write('bridge.duplicate_event',{eventId,type:e.type},{context:{workerId:c.worker.id}});continue;}
       if (e.type === 'session_ready') {
-        this.workers.update(c.worker, { ...(e.capabilities ? { capabilities: e.capabilities } : {}), ...(e.sessionFile ? { sessionFile: e.sessionFile } : {}), ...(e.systemPrompt ? { systemPrompt: e.systemPrompt } : {}), externalConnected: true });
+        if (e.sessionFile) {
+          const activeConn = this.findSessionConnection(e.sessionFile, { exceptConnectionId: c.id, exceptWorkerId: c.worker.id });
+          const projectMains = this.store.state.workers.filter(w => w.projectId === c.project.id && w.role === 'main');
+          const occupant = activeConn ? activeConn.worker : findSessionOccupant(projectMains, e.sessionFile, { ownWorkerId: c.worker.id });
+          if (occupant) throw Object.assign(problem('다른 Pi 창에서 사용 중인 대화입니다. 해당 창에서 이어서 진행하세요.', 409), { code: 'SESSION_ACTIVE' });
+        }
+        const sessionPatch = e.sessionFile ? { sessionFile: e.sessionFile } : (e.awaitingInstruction ? { sessionFile: null } : {});
+        this.workers.update(c.worker, { ...(e.capabilities ? { capabilities: e.capabilities } : {}), ...sessionPatch, ...(e.systemPrompt ? { systemPrompt: e.systemPrompt } : {}), externalConnected: true });
       }
       if (e.type === 'user_message' || e.type === 'run_started') {
         if (!e.runId) throw problem('run start requires runId', 400);
@@ -97,8 +159,28 @@ export class ExternalBridge {
     }
     return { received: true, workerId: c.worker.id };
   }
+  // 같은 연결 안에서 /resume으로 세션을 바꾸기 전에 attach와 동일한 직렬화 큐에서 점유를 먼저 예약한다.
+  reserveSession(connection, sessionFile) {
+    const run = async () => {
+      if (this.connections.get(connection.id) !== connection) throw problem('Pi 연결이 없습니다. 다시 연결하세요.', 404);
+      if (typeof sessionFile !== 'string' || !sessionFile) throw problem('대화 파일 경로가 필요합니다.', 400);
+      const guardedProject = attachResumeWorkers([connection.project], this.store.state.workers)[0];
+      let verified;
+      try { verified = validateResumeFile({ runtimeDir: this.workers.runtimeDir, project: guardedProject, sessionFile }); }
+      catch (error) { throw problem(error.message, 400); }
+      const activeConn = this.findSessionConnection(verified.file, { exceptConnectionId: connection.id, exceptWorkerId: connection.worker.id });
+      const occupant = activeConn ? activeConn.worker : findSessionOccupant(guardedProject.resumeWorkers, verified.file, { ownWorkerId: connection.worker.id });
+      if (occupant) throw Object.assign(problem('다른 Pi 창에서 사용 중인 대화입니다. 해당 창에서 이어서 진행하세요.', 409), { code: 'SESSION_ACTIVE' });
+      this.workers.update(connection.worker, { sessionFile: verified.file });
+      return { reserved: true, sessionFile: verified.file };
+    };
+    const next = this.connecting.then(run);
+    this.connecting = next.then(() => {}, () => {});
+    return next;
+  }
   request(id, { id: requestId, name, args = {} } = {}) {
     const c = this.get(id); if (!requestId) throw problem('request id is required', 400);
+    if (name === 'reserve_session') return this.reserveSession(c, args?.sessionFile);
     const fingerprint=hash(JSON.stringify({name,args})),file=receipt(c,'requests',requestId),prior=c.requests.get(requestId);
     if(prior){if(prior.fingerprint!==fingerprint)throw problem('Request id was already used for different arguments');return prior.promise;}
     if(fs.existsSync(file)){const saved=JSON.parse(fs.readFileSync(file,'utf8'));if(saved.fingerprint!==fingerprint)throw problem('Request id was already used for different arguments');if(saved.state==='completed')return Promise.resolve(saved.result);if(saved.state==='failed')return Promise.reject(Object.assign(Error(saved.error.message),saved.error));throw problem('Previous request outcome is uncertain; automatic redispatch is forbidden.');}
@@ -121,7 +203,7 @@ export class ExternalBridge {
     c.response?.end();
     if (this.workers.children.get(c.worker.id) === c.state) this.workers.children.delete(c.worker.id);
     this.connections.delete(id);c.events.clear();c.pump=null;c.response=null;
-    this.workers.update(c.worker, { externalConnected: false, ...(busy.has(c.worker.status) ? { status: 'interrupted', error: 'Pi 지시 창 연결이 종료되었습니다. 작업 기록은 보존됩니다.' } : {}) });
+    this.workers.update(c.worker, { externalConnected: false, activeSurfaceId: null, ...(busy.has(c.worker.status) ? { status: 'interrupted', error: 'Pi 지시 창 연결이 종료되었습니다. 작업 기록은 보존됩니다.' } : {}) });
     return { disconnected: true };
   }
   async checkConnections() { for (const c of [...this.connections.values()]) if (c.pid && !this.isAlive(c.pid)) await this.disconnect(c.id); }

@@ -235,6 +235,29 @@ button.icon-control:hover, a.icon-control:hover, .icon-btn:hover {
   flex-shrink: 0;
 }
 
+.resume-btn {
+  height: 32px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.resume-btn:hover:not(:disabled) {
+  border-color: var(--run);
+  color: var(--run);
+  background: var(--selected);
+}
+
 .project-menu {
   position: absolute;
   top: calc(100% + 4px);
@@ -388,6 +411,8 @@ button.icon-control:hover, a.icon-control:hover, .icon-btn:hover {
 @media (max-width: 520px) {
   .app-header { padding: 0 12px; }
   .header-left { gap: 8px; }
+  .resume-btn { padding: 0 9px; }
+  .reader-title-row { flex-wrap: wrap; gap: 8px 12px; }
   #connection-text { display: none; }
   .conn-badge { padding-right: 0; }
 }

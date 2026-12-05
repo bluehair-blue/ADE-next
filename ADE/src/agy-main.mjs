@@ -26,6 +26,77 @@ import {
 
 const AGY_MAIN_PROVIDERS = ['google-vertex', 'google', 'github-copilot'];
 const EXCLUDED_NATIVE_TOOLS = new Set(['terminal', 'read', 'write', 'edit', 'grep', 'find', 'ls']);
+export const AGY_SESSION_ENTRY_TYPE = 'ade_agy_session';
+
+const promptHashOf = text => crypto.createHash('sha256').update(String(text || '')).digest('hex').slice(0, 16);
+const piSessionIdOf = session => {
+  try { return session?.sessionManager?.getSessionId?.() || session?.sessionId || ''; } catch { return ''; }
+};
+
+/**
+ * Pi 세션 JSONL에서 안전하게 재개할 수 있는 AGY ACP 세션 ID를 찾는다.
+ * - 현재 갈래의 마지막 ade_agy_session 이후에 압축·분기 요약이 없어야 한다.
+ * - 포크/분할 복사를 막기 위해 Pi 세션 ID가 기록돼 있으면 현재 세션 ID와 같아야 한다.
+ * - /tree 되돌리기를 막기 위해 파일 전체에서 같은 AGY 세션의 가장 최근 기록이 현재 갈래 안에 있어야 한다.
+ */
+export function findResumableAgySession(session, { cwd, promptHash, priorMessages = [] } = {}) {
+  const sm = session?.sessionManager;
+  if (typeof sm?.getBranch !== 'function') return null;
+  let branch;
+  try { branch = sm.getBranch(); } catch { return null; }
+  if (!Array.isArray(branch) || !branch.length) return null;
+
+  let lastIdx = -1;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (entry?.type === 'custom' && entry.customType === AGY_SESSION_ENTRY_TYPE) {
+      lastIdx = i;
+      break;
+    }
+  }
+  if (lastIdx < 0) return null;
+
+  const entry = branch[lastIdx];
+  const data = entry?.data;
+  if (!data || data.reset || typeof data.sessionId !== 'string' || !data.sessionId) return null;
+
+  for (let i = lastIdx + 1; i < branch.length; i++) {
+    const after = branch[i];
+    if (after?.type === 'compaction' || after?.type === 'branch_summary') return null;
+  }
+
+  const currentPiId = piSessionIdOf(session);
+  if (!data.piSessionId || !currentPiId || data.piSessionId !== currentPiId) return null;
+  if (!data.cwd || (cwd && path.resolve(data.cwd) !== path.resolve(cwd))) return null;
+  if (promptHash && data.promptHash !== promptHash) return null;
+
+  if (typeof sm.getEntries === 'function') {
+    let allEntries;
+    try { allEntries = sm.getEntries(); } catch { allEntries = null; }
+    if (Array.isArray(allEntries)) {
+      let latestOverall = null;
+      for (let i = allEntries.length - 1; i >= 0; i--) {
+        const candidate = allEntries[i];
+        if (candidate?.type === 'custom' && candidate.customType === AGY_SESSION_ENTRY_TYPE && candidate.data?.sessionId === data.sessionId) {
+          latestOverall = candidate;
+          break;
+        }
+      }
+      if (latestOverall && latestOverall !== entry && (!latestOverall.id || latestOverall.id !== entry.id)) {
+        return null;
+      }
+    }
+  }
+
+  const syncedTimestamp = Number.isFinite(data.syncedTimestamp) ? data.syncedTimestamp : null;
+  if (syncedTimestamp === null) return null;
+  if (Array.isArray(priorMessages) && priorMessages.length) {
+    const found = priorMessages.some(m => m?.timestamp === syncedTimestamp);
+    if (!found) return null;
+  }
+
+  return { sessionId: data.sessionId, syncedTimestamp };
+}
 
 function normalizeAcpToolName(name) {
   if (!name) return 'tool';
@@ -124,6 +195,7 @@ export async function createAdeToolBridge({ getTools, onToolUpdate = () => {} })
   const token = crypto.randomBytes(32).toString('hex');
   const callsInFlight = new Map();
   const bridgeController = new AbortController();
+  let toolsListCount = 0;
 
   const exposedTools = () => (getTools?.() ?? []).filter(tool => tool?.name && !EXCLUDED_NATIVE_TOOLS.has(tool.name));
 
@@ -150,6 +222,7 @@ export async function createAdeToolBridge({ getTools, onToolUpdate = () => {} })
         return;
       }
       if (r.method === 'tools/list') {
+        toolsListCount++;
         result = {
           tools: exposedTools().map(t => ({
             name: t.name,
@@ -201,6 +274,7 @@ export async function createAdeToolBridge({ getTools, onToolUpdate = () => {} })
 
   return {
     mcpServerSpec,
+    get toolsListCount() { return toolsListCount; },
     async close() {
       bridgeController.abort();
       for (const c of callsInFlight.values()) c.abort();
@@ -255,6 +329,9 @@ export function installAgyMain({
   let lastKnownContextTokens = 0;
   let lastKnownContextWindow = 0;
   let lastSyncedMessage = null;
+  let currentPromptHash = '';
+  let lastPersistedSessionId = null;
+  let suppressPersistedResume = false;
   let pendingReset = false;
 
   const isEligible = () => {
@@ -272,19 +349,40 @@ export function installAgyMain({
     return { ok: true, executable, modelId: model.id, thinkingLevel, agyId };
   };
 
-  function resetSession(reason = 'manual') {
-    if (active) {
-      pendingReset = true;
-      return;
-    }
+  function persistResetEntry(reason, sessionId = lastPersistedSessionId) {
+    if (typeof session?.sessionManager?.appendCustomEntry !== 'function') return;
+    const hadAgy = !!(client || sessionId || findResumableAgySession(session, { cwd }));
+    if (!hadAgy) return;
+    try {
+      session.sessionManager.appendCustomEntry(AGY_SESSION_ENTRY_TYPE, {
+        ...(sessionId ? { sessionId } : {}),
+        reset: true,
+        reason,
+      });
+    } catch {}
+  }
+
+  function clearClientState(reason) {
+    const prevSid = client?.sessionId || lastPersistedSessionId;
     client?.close();
     client = null;
     agySessionHasContext = false;
     lastKnownContextTokens = 0;
     lastKnownContextWindow = 0;
     lastSyncedMessage = null;
-    pendingReset = false;
+    suppressPersistedResume = true;
+    persistResetEntry(reason, prevSid);
+    lastPersistedSessionId = null;
     trace('agy_main.session_reset', { reason });
+  }
+
+  function resetSession(reason = 'manual') {
+    if (active) {
+      pendingReset = true;
+      return;
+    }
+    pendingReset = false;
+    clearClientState(reason);
   }
 
   const unregisterWrapper = policy.registerWrapper({
@@ -292,17 +390,26 @@ export function installAgyMain({
     onReset: reason => resetSession(reason),
   });
 
-  async function ensureClient(executable) {
-    if (client?.running) return client;
+  async function ensureClient(executable, { priorMessages = [] } = {}) {
+    if (client?.running) return { client, resumeCandidate: null };
     if (!bridge) {
       bridge = await bridgeFactory({ getTools });
     }
     const systemPromptAppend = getSystemPromptAppend() || '';
+    currentPromptHash = promptHashOf(systemPromptAppend);
+    const resumeCandidate = suppressPersistedResume
+      ? null
+      : findResumableAgySession(session, { cwd, promptHash: currentPromptHash, priorMessages });
+    const toolsListBefore = typeof bridge?.toolsListCount === 'number' ? bridge.toolsListCount : null;
     client = clientFactory({
       exe: executable,
       cwd,
       mcpServers: [bridge.mcpServerSpec],
       systemPromptAppend,
+      ...(resumeCandidate ? {
+        resumeSessionId: resumeCandidate.sessionId,
+        verifyResume: toolsListBefore === null ? null : () => bridge.toolsListCount > toolsListBefore,
+      } : {}),
       onGuardBlock: info => {
         trace('agy_main.guard_block', info, 'warn');
         try { currentGuardBlockHandler?.(info); } catch {}
@@ -317,7 +424,7 @@ export function installAgyMain({
     lastKnownContextTokens = 0;
     lastKnownContextWindow = 0;
     lastSyncedMessage = null;
-    return client;
+    return { client, resumeCandidate };
   }
 
   let currentUpdateHandler = null;
@@ -408,7 +515,30 @@ export function installAgyMain({
           }
         }
         policy.persistCliTurn(last, 'agy');
-        if (agySessionHasContext) lastSyncedMessage = last;
+        if (agySessionHasContext) {
+          lastSyncedMessage = last;
+          const sid = client?.sessionId || lastPersistedSessionId;
+          if (stopReason === 'stop' && sid) {
+            suppressPersistedResume = false;
+            lastPersistedSessionId = sid;
+            if (typeof session?.sessionManager?.appendCustomEntry === 'function' && Number.isFinite(last?.timestamp)) {
+              try {
+                session.sessionManager.appendCustomEntry(AGY_SESSION_ENTRY_TYPE, {
+                  sessionId: sid,
+                  piSessionId: piSessionIdOf(session),
+                  cwd,
+                  promptHash: currentPromptHash,
+                  syncedTimestamp: last.timestamp,
+                });
+              } catch {}
+            }
+          } else if (sid) {
+            // 중단·오류 턴은 AGY 세션이 전진했을 수 있으므로 dirty(reset) 표시로 /tree 되돌리기·중복 전송을 차단한다.
+            suppressPersistedResume = true;
+            persistResetEntry(stopReason, sid);
+            lastPersistedSessionId = null;
+          }
+        }
         await agent.processEvents({ type: 'turn_end', message: last, toolResults: [] });
         await agent.processEvents({ type: 'agent_end', messages: finishedMessages });
       };
@@ -495,16 +625,28 @@ export function installAgyMain({
         const syncedIndex = hadLiveClient && lastSyncedMessage ? priorMessages.lastIndexOf(lastSyncedMessage) : -1;
         // 살아 있는 AGY 세션에서 이전 동기화 지점을 못 찾으면(분기 이탈·외부 세션 교체) 중복 문맥을 막기 위해 먼저 리셋한다.
         if (hadLiveClient && !agySessionHasContext && syncedIndex < 0) {
-          client?.close();
-          client = null;
-          lastKnownContextTokens = 0;
-          lastKnownContextWindow = 0;
-          lastSyncedMessage = null;
-          trace('agy_main.session_reset', { reason: 'context_diverged' });
+          clearClientState('context_diverged');
         }
-        const acp = await ensureClient(check.executable);
+        const { client: acp, resumeCandidate } = await ensureClient(check.executable, { priorMessages });
+        if (resumeCandidate && typeof acp.ensureSession === 'function') {
+          await acp.ensureSession({ model: check.modelId, thinkingLevel: check.thinkingLevel, mode: 'default' });
+        }
+        const resumedNow = !!(resumeCandidate && acp.resumed);
+        if (resumedNow) {
+          lastPersistedSessionId = acp.sessionId || resumeCandidate.sessionId;
+          trace('agy_main.session_resumed', { sessionId: acp.sessionId });
+        }
         const turnParts = [];
-        if (!agySessionHasContext) {
+        if (resumedNow) {
+          // 재개된 AGY 세션 이후에 네이티브 폴백 턴이 끼어 있었다면 그 뒤의 누락 턴만 이어 붙인다.
+          if (resumeCandidate.syncedTimestamp !== null) {
+            const tsIdx = priorMessages.findLastIndex(m => m?.timestamp === resumeCandidate.syncedTimestamp);
+            if (tsIdx >= 0 && tsIdx + 1 < priorMessages.length) {
+              const missed = buildPriorContextPreface(priorMessages.slice(tsIdx + 1), { header: 'Conversation turns handled outside AGY since your last reply:' });
+              if (missed) turnParts.push(missed);
+            }
+          }
+        } else if (!agySessionHasContext) {
           // 살아 있는 AGY 세션으로 폴백·모델 전환 뒤 복귀할 때는 세션을 리셋하지 않고 빠진 네이티브 턴만 이어 붙인다.
           const prior = syncedIndex >= 0
             ? buildPriorContextPreface(priorMessages.slice(syncedIndex + 1), { header: 'Conversation turns handled outside AGY since your last reply:' })
@@ -584,6 +726,10 @@ export function installAgyMain({
         trace('agy_main.error', { status, message: error.message, emittedAssistantOrTool, recheckAt }, 'warn');
         // 아직 화면에 답이나 도구 호출이 나가지 않았으면 같은 지시를 기존 Pi 런타임(Copilot → Vertex)으로 즉시 인계한다.
         if (!emittedAssistantOrTool) {
+          if (!agySessionHasContext && client?.resumed) {
+            client?.close();
+            client = null;
+          }
           fallbackResult = { status, model: check.agyId, message: error.message, ...(recheckAt ? { recheckAt } : {}) };
           await agent.processEvents({ type: 'agent_end', messages: [] });
           return;

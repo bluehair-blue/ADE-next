@@ -15,6 +15,10 @@ export const keepPi = '작업 계속하기', stopPi = '작업을 중단하고 �
 export const closeWarning = reason => reason + ' 지금 Pi를 종료하면 작업이 중단될 수 있습니다.';
 
 export const withCloseGuard = Base => class extends Base {
+ showSessionSelector() {
+  if (typeof this.openResumeSelector === 'function') return this.openResumeSelector(this);
+  return super.showSessionSelector();
+ }
  async shutdown(options) {
   if (this.isShuttingDown) return;
   if (options?.fromSignal || options?.confirmed) return super.shutdown(options);

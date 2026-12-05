@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import {createReadStream} from 'node:fs';
 import path from 'node:path';
 import {activeTaskStates,conversationKey,readConversationHeader} from './state-db.mjs';
+import {attachResumeWorkers,findSessionOccupant,sameFilePath} from './pi-resume-guard.mjs';
 
 
 export const SESSION_KINDS=['instruction','opinion','task'];
@@ -149,10 +150,41 @@ const PI_CHECK_INTERVAL_MS=1500;
 
 /** 저장된 대화(Pi·ADE 워커의 JSONL)와 지시 목록. 파일 경로는 등록할 때 저장소에 적고, 조회 때는 그 파일만 확인한다. */
 export function conversationLibrary(runtime,db){
- const pending=new Set(),seenFiles=new Set(),piDirStamps=new Map();let walked=false,lastPiCheckAt=0;
+ const pending=new Set(),seenFiles=new Set(),piDirStamps=new Map(),resumeMetaCache=new Map();let walked=false,lastPiCheckAt=0;
  if(db.setting('seen_since')===null)db.setSetting('seen_since',Date.now());
  const since=()=>db.setting('seen_since');
  const seenAt=id=>Math.max(since(),db.readMark(id)?.opened_at||0);
+ // /resume 카탈로그용 경량 메타(세션 이름 우선 제목 + 메시지 수). 파일 크기·수정 시각이 같으면 재사용한다.
+ function readResumeMeta(file,stat,fallbackTitle){
+  const cached=resumeMetaCache.get(file);
+  if(cached&&cached.size===stat.size&&cached.mtimeMs===stat.mtimeMs)return cached;
+  let sessionName='',firstUser='',messageCount=0;
+  try{
+   const fd=fs.openSync(file,'r'),chunk=Buffer.allocUnsafe(65536);let carry=[];
+   const handleLine=raw=>{
+    if(!raw.trim())return;let row;try{row=JSON.parse(raw);}catch{return;}
+    if(row.type==='session_info'&&typeof row.name==='string'&&row.name.trim())sessionName=row.name.trim();
+    else if(row.type==='message'&&['user','assistant'].includes(row.message?.role)){
+     messageCount++;
+     if(!firstUser&&row.message.role==='user'){const text=flat(textOf(row.message));if(text)firstUser=cut(text,140);}
+    }
+   };
+   try{
+    for(let read=fs.readSync(fd,chunk,0,chunk.length,null);read>0;read=fs.readSync(fd,chunk,0,chunk.length,null)){
+     let start=0;
+     for(let idx=chunk.indexOf(10,start);idx>=0&&idx<read;idx=chunk.indexOf(10,start)){
+      const part=chunk.subarray(start,idx);handleLine((carry.length?Buffer.concat([...carry,part]):part).toString('utf8'));carry=[];start=idx+1;
+     }
+     if(start<read)carry.push(Buffer.from(chunk.subarray(start,read)));
+    }
+    if(carry.length)handleLine(Buffer.concat(carry).toString('utf8'));
+   }finally{fs.closeSync(fd);}
+  }catch{}
+  const meta={size:stat.size,mtimeMs:stat.mtimeMs,title:cut(flat(sessionName||firstUser||fallbackTitle||UNTITLED),140)||UNTITLED,messageCount};
+  resumeMetaCache.set(file,meta);
+  if(resumeMetaCache.size>2000){const oldest=resumeMetaCache.keys().next().value;resumeMetaCache.delete(oldest);}
+  return meta;
+ }
  function register(file,workers,known){
   const key=conversationKey(file);if(!key)return null;
   let stat;try{stat=fs.statSync(file);}catch(error){if(error.code==='ENOENT')return null;throw error;}
@@ -285,8 +317,14 @@ export function conversationLibrary(runtime,db){
    own.children.push({id:t.id,kind:t.kind==='opinion'?'opinion':'task',title:t.title||'',status:t.status,provider:t.provider||workers.find(w=>w.id===t.workerId)?.provider,model:t.model,thinkingLevel:t.thinkingLevel,workerId:t.workerId,projectId:t.projectId,parentRunId:t.parentRunId||null,
     purpose:t.parentRunId?own.purposes.find(p=>p.runId===t.parentRunId)?.purpose:undefined,createdAt:t.createdAt,updatedAt:t.updatedAt,finishedAt:t.finishedAt,error:typeof t.error==='string'?t.error:undefined,unread:ended&&at>seenAt('task:'+t.id)});
   }
+  // 활성 워커의 sessionFile을 미리 정규화해 항목×워커 반복 realpathSync 비용을 없앤다.
+  const normKey=file=>{const resolved=path.resolve(file);return process.platform==='win32'?resolved.toLowerCase():resolved;};
+  const activeByFile=new Map();
+  for(const w of workers)if(w.sessionFile&&(w.externalConnected||liveWorker.has(w.status)))activeByFile.set(normKey(w.sessionFile),w);
+  const workerById=new Map(workers.map(w=>[w.id,w]));
   return items.map(item=>{
-   const worker=workers.find(w=>w.id===item.owner),current=worker?.sessionFile?path.resolve(worker.sessionFile).toLowerCase()===path.resolve(item.file).toLowerCase():latest.get(item.source+'/'+item.owner)===item;
+   const itemKey=normKey(item.file),activeWorker=activeByFile.get(itemKey);
+   const ownerWorker=workerById.get(item.owner),worker=activeWorker||ownerWorker,current=worker?.sessionFile?normKey(worker.sessionFile)===itemKey:latest.get(item.source+'/'+item.owner)===item;
    const running=!!worker&&liveWorker.has(worker.status)&&current,base={role:item.source==='Pi'?'main':'sub',live:running,unread:!running&&item.updated>seenAt(item.key)};
    if(base.role==='sub')return {...base,orphan:!used.has(item.owner)};
    const own=extra.get(item.key);
@@ -355,6 +393,12 @@ export function conversationLibrary(runtime,db){
   const again=resolveOnce(id,projects,workers);
   if(!again)throw Object.assign(Error('이 지시를 찾을 수 없습니다.'),{status:404});return again;
  }
+ // pi-resume-guard와 동일한 기준(store==='pi', 파일 존재, 프로젝트 main 워커 소유, cwd 일치)을 한 곳에서 판정한다.
+ function isValidPiRow(row,withMains){
+  if(!row||row.store!=='pi'||!row.transcript_path||!fs.existsSync(row.transcript_path))return null;
+  const project=withMains.find(p=>p.path&&row.cwd&&sameFilePath(row.cwd,p.path)&&p.resumeWorkers.some(w=>w.id===row.owner));
+  return project||null;
+ }
  return {
   /** 새 대화 파일의 경로를 기억해 둔다. 파일은 첫 메시지가 저장될 때 생기므로 다음 조회에서 등록한다. */
   note(file){if(conversationKey(file))pending.add(file);},
@@ -376,7 +420,8 @@ export function conversationLibrary(runtime,db){
    const headSession=baseThread.kind==='conversation'?null:db.getRun(baseThread.id);
    const thread=headSession?{...baseThread,...(headSession.consultation?{consultation:headSession.consultation}:{}),...(headSession.triad?{triad:headSession.triad}:{}),...(headSession.tokens?{tokens:headSession.tokens}:{})}:baseThread;
    const mappedConversation=conversationRow?mapConversation(conversationRow,projects,workers):null;
-   const conversation=mappedConversation?{key:mappedConversation.key,sessionId:mappedConversation.sessionId,title:mappedConversation.title,projectId:mappedConversation.projectId,startedAt:mappedConversation.started?new Date(mappedConversation.started).toISOString():null,updatedAt:mappedConversation.updated?new Date(mappedConversation.updated).toISOString():null}:null;
+   const resumable=Boolean(conversationRow&&isValidPiRow(conversationRow,attachResumeWorkers(projects,workers)));
+   const conversation=mappedConversation?{key:mappedConversation.key,sessionId:mappedConversation.sessionId,title:mappedConversation.title,projectId:mappedConversation.projectId,store:conversationRow.store,resumable,startedAt:mappedConversation.started?new Date(mappedConversation.started).toISOString():null,updatedAt:mappedConversation.updated?new Date(mappedConversation.updated).toISOString():null}:null;
    const enrich=item=>{
     const session=db.getRun(item.id)||{},record=db.runRecord(item.runId,{responses:!item.taskId}),worker=workers.find(w=>w.id===item.workerId);
     const isLiveRun=Boolean(live.has(item.status)&&worker?.runId&&worker.runId===item.runId&&typeof worker.output==='string');
@@ -399,6 +444,80 @@ export function conversationLibrary(runtime,db){
    return {requestedId:id,...(at===undefined?{}:{seq:at}),thread,conversation,participants,artifacts,...(messagesPage?{messages:messagesPage.messages,totalMessages:messagesPage.totalMessages,truncatedMessages:messagesPage.truncatedMessages,nextMessageOffset:null}:{})};
   },
   markThreadRead(id,{projects,workers}){const {thread}=resolve(id,projects,workers),ids=[thread.id,...thread.children.map(child=>child.id)];return {read:ids,at:db.markRead(ids)};},
+  // pi-resume-guard와 동일한 기준(등록된 프로젝트의 main 워커 소유 + cwd 일치)으로 Pi 대화를 찾는다.
+  findPiConversation(key,{projects,workers}){
+   if(typeof key!=='string'||!/^[a-f0-9]{64}$/.test(key))return null;
+   let row=refreshOneConversation(db.conversation(key),workers);
+   if(!row||row.store!=='pi'||!fs.existsSync(row.transcript_path)){
+    scan(projects,workers,{full:true,store:'pi'});
+    row=refreshOneConversation(db.conversation(key),workers);
+   }
+   const project=isValidPiRow(row,attachResumeWorkers(projects,workers));
+   if(!project)return null;
+   const mapped=mapConversation(row,projects,workers);
+   let stat;try{stat=fs.statSync(row.transcript_path);}catch{return null;}
+   const meta=readResumeMeta(row.transcript_path,stat,mapped.title);
+   return {...mapped,projectId:project.id,title:meta.title,messageCount:meta.messageCount,cwd:row.cwd,store:row.store};
+  },
+  resolvePiConversation(id,{projects,workers}){
+   if(typeof id!=='string'||!id)return null;
+   if(/^[a-f0-9]{64}$/.test(id)){const direct=this.findPiConversation(id,{projects,workers});if(direct)return direct;}
+   let resolved;try{resolved=resolve(id,projects,workers);}catch{return null;}
+   const withMains=attachResumeWorkers(projects,workers);
+   let conv=resolved?.conversationRow;
+   if(!isValidPiRow(conv,withMains)){
+    const runRow=db.runRow(id);
+    if(runRow?.parent_conversation_id){
+     const parentConv=refreshOneConversation(db.conversation(runRow.parent_conversation_id),workers);
+     if(isValidPiRow(parentConv,withMains))conv=parentConv;
+    }
+   }
+   const project=isValidPiRow(conv,withMains);
+   if(!project)return null;
+   const mapped=mapConversation(conv,projects,workers);
+   let stat;try{stat=fs.statSync(conv.transcript_path);}catch{return null;}
+   const meta=readResumeMeta(conv.transcript_path,stat,mapped.title);
+   return {...mapped,projectId:project.id,title:meta.title,messageCount:meta.messageCount,cwd:conv.cwd,store:conv.store};
+  },
+  resumeCatalog({projects,workers}){
+   const items=scan(projects,workers,{store:'pi',checkFiles:true});
+   const withMains=attachResumeWorkers(projects,workers);
+   const byProject=new Map(withMains.map(project=>[project.id,[]]));
+   for(const item of items){
+    if(!item.file||!fs.existsSync(item.file))continue;
+    let stat;try{stat=fs.statSync(item.file);}catch{continue;}
+    const row=db.conversation(item.key);
+    const project=isValidPiRow(row,withMains);
+    if(!project)continue;
+    const meta=readResumeMeta(item.file,stat,item.title);
+    const occupant=findSessionOccupant(project.resumeWorkers,item.file);
+    byProject.get(project.id).push({
+     key:item.key,sessionId:item.sessionId,file:item.file,owner:item.owner,projectId:project.id,
+     title:meta.title,startedAt:item.started||item.updated,updatedAt:item.updated,messageCount:meta.messageCount,
+     active:Boolean(occupant),activeWorkerId:occupant?.id??null,activeSurfaceId:occupant?(occupant.activeSurfaceId||occupant.surfaceId||'main'):null,
+    });
+   }
+   const catalog=withMains.map(project=>{
+    const list=(byProject.get(project.id)||[]).sort((a,b)=>b.updatedAt-a.updatedAt||a.key.localeCompare(b.key));
+    return {id:project.id,name:project.name,path:project.path,sessionCount:list.length,lastUpdatedAt:list[0]?.updatedAt??0,sessions:list};
+   }).sort((a,b)=>(b.lastUpdatedAt-a.lastUpdatedAt)||a.name.localeCompare(b.name));
+   return {projects:catalog};
+  },
+  latestPiConversation(projectId,{projects,workers}){
+   const withMains=attachResumeWorkers(projects,workers);
+   const project=withMains.find(p=>p.id===projectId);
+   if(!project)return null;
+   const items=scan(projects,workers,{store:'pi',checkFiles:true});
+   for(const item of items){
+    if(item.projectId!==projectId||!project.resumeWorkers.some(w=>w.id===item.owner))continue;
+    const row=db.conversation(item.key);
+    if(!isValidPiRow(row,[project]))continue;
+    let stat;try{stat=fs.statSync(item.file);}catch{continue;}
+    const meta=readResumeMeta(item.file,stat,item.title);
+    return {key:item.key,sessionId:item.sessionId,file:item.file,owner:item.owner,projectId:project.id,title:meta.title,startedAt:item.started||item.updated,updatedAt:item.updated,messageCount:meta.messageCount};
+   }
+   return null;
+  },
   // tasks(): 작업 메타 목록. 목록을 낼 때만 부른다.
   async handle(url,projects,workers,workSessions=[],{tasks=()=>[]}={}){
    const items=scan(projects,workers);

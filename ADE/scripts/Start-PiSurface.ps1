@@ -4,6 +4,7 @@ param(
  [Parameter(Mandatory=$true)][string]$Server,
  [Parameter(Mandatory=$true)][string]$Node,
  [string]$Project,
+ [ValidatePattern('^[a-f0-9]{64}$')][string]$ResumeKey,
  [string]$Provider,
  [string]$Model,
  [ValidateSet('off','minimal','low','medium','high','xhigh','max')][string]$Thinking,
@@ -129,7 +130,7 @@ function Start-ManagedTerminal($terminalArguments) {
 if ($Terminal) {
  if (!$GuardHost) {
   $params=@('-NoLogo','-NoProfile','-File',$PSCommandPath,'-Terminal','-GuardHost','-AppRoot',$AppRoot,'-Runtime',$Runtime,'-Server',$Server,'-Node',$Node,'-Layout',$Layout)
-  foreach ($name in @('SurfaceId','Project','Provider','Model','Thinking','Label','LaunchToken')) { if ($PSBoundParameters[$name]) { $params+=@(('-'+$name),[string]$PSBoundParameters[$name]) } }
+  foreach ($name in @('SurfaceId','Project','ResumeKey','Provider','Model','Thinking','Label','LaunchToken')) { if ($PSBoundParameters[$name]) { $params+=@(('-'+$name),[string]$PSBoundParameters[$name]) } }
   if ($SurfaceId) { $env:ADE_PI_WINDOW_NAME=$windowName } else { Remove-Item Env:ADE_PI_WINDOW_NAME -ErrorAction SilentlyContinue }
   & $Node (Join-Path $AppRoot 'src/pi-console.mjs') start (Join-Path $PSHOME 'powershell.exe') @params
   exit $LASTEXITCODE
@@ -144,6 +145,7 @@ if ($Terminal) {
   $previousSurface=Read-Surface
   $pendingNewInstruction=[bool]($Project -and $previousSurface.projectId -eq $Project -and $previousSurface.awaitingNewInstruction)
   $record = [ordered]@{pid=$PID;startedAt=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o');windowHandle=[AdePiConsole]::GetConsoleWindow().ToInt64();status='starting';projectId=$Project;monitorUrl=($Server+'/monitor.html?follow=pi');server=$Server;awaitingNewInstruction=$pendingNewInstruction}
+  if ($ResumeKey) { $record.resumeKey=$ResumeKey }
   if ($env:ADE_PI_CONSOLE_ID) { $record.consoleId=$env:ADE_PI_CONSOLE_ID }
   if ($Provider) { $record.provider=$Provider }; if ($Model) { $record.model=$Model }; if ($Thinking) { $record.thinkingLevel=$Thinking }
   if (!$SurfaceId -and $LaunchToken) { $record.terminalLaunchId=$LaunchToken; $record.wtSession=$env:WT_SESSION }
@@ -155,6 +157,7 @@ if ($Terminal) {
   $hostArguments = @((Join-Path $AppRoot 'src\pi-cli.mjs'),'--server',$Server,'--runtime',$Runtime,'--surface-state',$surfaceFile)
   if ($SurfaceId) { $hostArguments += @('--surface-id',$SurfaceId) }
   if ($Project) { $hostArguments += @('--project',$Project) }
+  if ($ResumeKey) { $hostArguments += @('--resume-key',$ResumeKey) }
   if ($Provider) { $hostArguments += @('--provider',$Provider) }
   if ($Model) { $hostArguments += @('--model',$Model) }
   if ($Thinking) { $hostArguments += @('--thinking',$Thinking) }
@@ -224,6 +227,7 @@ try {
  }
  $terminalArguments = @('-NoLogo','-NoProfile','-File',(Quote-Argument $PSCommandPath),'-Terminal','-AppRoot',(Quote-Argument $AppRoot),'-Runtime',(Quote-Argument $Runtime),'-Server',(Quote-Argument $Server),'-Node',(Quote-Argument $Node))
  if ($Project) { $terminalArguments += @('-Project',(Quote-Argument $Project)) }
+ if ($ResumeKey) { $terminalArguments += @('-ResumeKey',(Quote-Argument $ResumeKey)) }
  if ($Provider) { $terminalArguments += @('-Provider',(Quote-Argument $Provider)) }
  if ($Model) { $terminalArguments += @('-Model',(Quote-Argument $Model)) }
  if ($Thinking) { $terminalArguments += @('-Thinking',(Quote-Argument $Thinking)) }

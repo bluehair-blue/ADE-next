@@ -58,6 +58,8 @@ export function createAgyAcpClient({
   cwd,
   mcpServers = [],
   systemPromptAppend = '',
+  resumeSessionId = null,
+  verifyResume = null,
   env = process.env,
   onUpdate = () => {},
   onGuardBlock = () => {},
@@ -73,6 +75,7 @@ export function createAgyAcpClient({
   let closed = false;
   let nextId = 1;
   let sessionId = null;
+  let resumedSession = false;
   let currentModel = null;
   let currentThinking = null;
   let currentMode = null;
@@ -212,7 +215,7 @@ export function createAgyAcpClient({
     if (!sessionId) {
       initPromise ??= (async () => {
         startProcess();
-        await sendRequest('initialize', {
+        const initResult = await sendRequest('initialize', {
           protocolVersion: 1,
           clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
           clientInfo: { name: 'ade-pi', version: '1.0.0' },
@@ -222,9 +225,31 @@ export function createAgyAcpClient({
           mcpServers,
           ...(systemPromptAppend ? { _meta: { antigravity: { systemPrompt: { append: systemPromptAppend } } } } : {}),
         };
-        const created = await sendRequest('session/new', newParams);
-        sessionId = created.sessionId;
-        const opts = Array.isArray(created.configOptions) ? created.configOptions : [];
+        const canResume = !!(
+          resumeSessionId &&
+          (initResult?.agentCapabilities?.sessionCapabilities?.resume || initResult?.agentCapabilities?.session_capabilities?.resume)
+        );
+        let opened = null;
+        if (canResume) {
+          try {
+            const candidate = await sendRequest('session/resume', { sessionId: resumeSessionId, ...newParams });
+            const ok = verifyResume ? await verifyResume() : true;
+            if (ok) {
+              opened = candidate;
+              sessionId = candidate?.sessionId || resumeSessionId;
+              resumedSession = true;
+            } else {
+              const staleId = candidate?.sessionId || resumeSessionId;
+              try { await sendRequest('session/close', { sessionId: staleId }); } catch {}
+            }
+          } catch {}
+        }
+        if (!opened) {
+          opened = await sendRequest('session/new', newParams);
+          sessionId = opened.sessionId;
+          resumedSession = false;
+        }
+        const opts = Array.isArray(opened?.configOptions) ? opened.configOptions : [];
         currentModel = opts.find(o => o.id === 'model')?.currentValue ?? null;
         currentThinking = opts.find(o => o.id === 'thought_level')?.currentValue ?? null;
         currentMode = opts.find(o => o.id === 'mode')?.currentValue ?? null;
@@ -273,6 +298,7 @@ export function createAgyAcpClient({
     const proc = child;
     child = null;
     sessionId = null;
+    resumedSession = false;
     initPromise = null;
     rl?.close();
     rl = null;
@@ -300,6 +326,7 @@ export function createAgyAcpClient({
 
   return {
     get sessionId() { return sessionId; },
+    get resumed() { return resumedSession; },
     get running() { return !!child && !closed; },
     ensureSession,
     prompt,

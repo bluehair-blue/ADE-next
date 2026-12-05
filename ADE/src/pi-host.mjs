@@ -46,7 +46,7 @@ export function createInboxTracker(){
  };
 }
 
-export async function createPiHost({monitor,runtimeDir,skillsDir:skillsDirOption=skillsDir,modelRuntimeFactory=createRuntime,initialMessage,intakeId,onInitialAccepted=async()=>{},freshSession=false,onNewInstruction,isRouting,onRoutingArmed,awaitingInstruction=false,deferReady=false,selection={},validateResume,triad:triadRequested=process.env.ADE_TRIAD,agyMainOptions}){
+export async function createPiHost({monitor,runtimeDir,skillsDir:skillsDirOption=skillsDir,modelRuntimeFactory=createRuntime,initialMessage,intakeId,onInitialAccepted=async()=>{},freshSession=false,requireSessionFile=false,onNewInstruction,isRouting,onRoutingArmed,awaitingInstruction=false,deferReady=false,selection={},validateResume,triad:triadRequested=process.env.ADE_TRIAD,agyMainOptions}){
  const worker={...monitor.worker,...selection,id:monitor.workerId,role:'main'},project=monitor.project;
  // 협의는 /triad로 켜고 끈다. triad 인자나 ADE_TRIAD(on, off, once)는 이 Pi 창의 첫 세션이 시작할 상태만 정한다. 서버가 협의 이벤트를 받을 때만 동작한다.
  // 요청 기록을 조각으로 나눠 쓰는 형식은 그것을 읽을 줄 아는 서버에 붙었을 때만 쓴다. 예전 서버에는 전처럼 통째로 쓴다.
@@ -145,12 +145,14 @@ export async function createPiHost({monitor,runtimeDir,skillsDir:skillsDirOption
   } else if (connection.rejectedEvent) label = 'ADE 일부 이벤트 거절 · 격리 기록 저장됨';
   status.link('monitor',label);
  }
- const pendingTeams=new Map();const sessions=path.join(dir,'sessions');const previous=freshSession?undefined:monitor.sessionFile||worker.sessionFile;const manager=previous&&fs.existsSync(previous)?SessionManager.open(previous,sessions,project.path):SessionManager.create(project.path,sessions);
+ const pendingTeams=new Map();const sessions=path.join(dir,'sessions');const previous=freshSession?undefined:monitor.sessionFile||worker.sessionFile;
+ if(requireSessionFile&&(!previous||!fs.existsSync(previous)))throw Error('요청한 Pi 세션 파일을 찾을 수 없어 작업을 이어가지 못했습니다.');
+ const manager=previous&&fs.existsSync(previous)?SessionManager.open(previous,sessions,project.path):SessionManager.create(project.path,sessions);
  host=await createAgentSessionRuntime(factory,{cwd:project.path,agentDir:dir,sessionManager:manager});
  async function activate(){setMonitorStatus(monitor.connectionStatus);deferReady=false;if(pendingReady){await emit('session_ready',pendingReady);monitor.sessionFile=pendingReady.sessionFile;pendingReady=undefined;}}
  async function close({disconnect=true}={}){if(closed)return;closed=true;inboxTracker?.clear();debug.write('host.close',{runId,runActive});await agyMain?.dispose();agyMain=undefined;for(const c of pendingTeams.values())c.abort();teamTools?.dispose();await currentTools?.dispose();if(disconnect)await monitor.close();model.close?.();await debug.close();}
  async function command(message){debug.write('command.receive',message,{context:{runId:message.runId??runId}});if(message.type==='context'){peers=message.peers;return;}if(message.type==='cancel'){if(message.runId&&message.runId!==runId)return;if(message.retryId&&message.retryId!==standaloneRetryId)return;await host.session.abort();return;}if(message.type==='message'){if(runActive){await host.session.steer(message.message);await emit('message_received',{messageId:message.messageId,text:message.message});}else await emit('message_queued',{messageId:message.messageId,text:message.message,delivery:'next_turn'});return;}if(message.type==='run'){if(runActive||runId)throw Error('Pi main already running');runId=message.runId;try{await host.session.prompt(message.message);}catch(error){debug.write('command.error',{error},{level:'error',context:{runId}});const failedRun=runId;runActive=false;runId=undefined;await emit('run_failed',{runId:failedRun,error:error.message});throw error;}} }
  const closeReason=()=>activePiWork(host.session,{running:runActive,pendingCommand:!!runId,team:pendingTeams.size,triad:triad?.collecting,routing:isRouting?.()});
- return {runtime:host,command,close,activate,closeReason,get routing(){return routing;},get triadSettings(){return {...triadSettings.snapshot(),source:triadSettings.source};},notify:(text,level='info')=>ui?.notify(text,level),setMonitorStatus,run:({runtime=host,getCloseReason=closeReason,onMode,terminal=new AdePiTerminal({projectName:project.name})}={})=>{const mode=new GuardedMode(runtime,{verbose:false,terminal});mode.getCloseReason=getCloseReason;onMode?.(mode);return mode.run();}};
+ return {runtime:host,command,close,activate,closeReason,get routing(){return routing;},get triadSettings(){return {...triadSettings.snapshot(),source:triadSettings.source};},notify:(text,level='info')=>ui?.notify(text,level),setMonitorStatus,run:({runtime=host,getCloseReason=closeReason,openResumeSelector,onMode,terminal=new AdePiTerminal({projectName:project.name})}={})=>{const mode=new GuardedMode(runtime,{verbose:false,terminal});mode.getCloseReason=getCloseReason;if(openResumeSelector)mode.openResumeSelector=openResumeSelector;onMode?.(mode);return mode.run();}};
 }catch(error){debug.write('host.error',{error},{level:'error'});await debug.close();throw error;}
 }

@@ -30,7 +30,7 @@ export function providerReason(p){
  return `로그인이 없습니다. ADE 폴더에서 npm run login -- ${p.provider}로 구독에 로그인하거나 settings/.env에 그 공급자의 API 키를 넣고 서버를 다시 켜세요.`;
 }
 export class Workers{
- constructor({store,library,artifacts,runtimeDir,loadModels=listProviderModels}){Object.assign(this,{store,library,artifacts,runtimeDir,loadModels});this.children=new Map();this.launching=new Set();this.cancelledLaunches=new Set();this.providers=[];this.debug=store.debug;let changed=false;for(const worker of store.state.workers)if(worker.externalConnected){worker.externalConnected=false;changed=true;}if(changed)store.save();}
+ constructor({store,library,artifacts,runtimeDir,loadModels=listProviderModels}){Object.assign(this,{store,library,artifacts,runtimeDir,loadModels});this.children=new Map();this.launching=new Set();this.cancelledLaunches=new Set();this.providers=[];this.debug=store.debug;let changed=false;for(const worker of store.state.workers)if(worker.externalConnected||worker.activeSurfaceId){worker.externalConnected=false;worker.activeSurfaceId=null;changed=true;}if(changed)store.save();}
  trace(event,w,data={},level='info'){this.debug?.write(event,data,{level,context:{workerId:w?.id,projectId:w?.projectId,runId:w?.runId,taskId:w?.taskId,provider:w?.provider}});}
  async refresh(){this.providers=(await discoverProviders()).map(p=>({...p,name:p.label,reason:providerReason(p),models:[{id:p.model,name:p.model}]}));this.debug?.write('providers.refreshed',{providers:this.providers});return this.providers;}
  // 연결 상태는 부를 때마다 다시 읽고, 모델 목록은 읽어 두었다가 Copilot 로그인이 바뀌면(계정마다 열린 모델이 다르다) 다시 읽는다. 목록을 읽지 못하면 models는 null이다.

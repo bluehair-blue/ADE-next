@@ -16,6 +16,11 @@ export function createPendingRouteStore(runtimeDir,surfaceId){
 // is durable; an unknown/previous claim is never automatically dispatched again.
 export function createProjectRouter({getCurrent,setCurrent,facade,connect,createHost,request,routeInstruction,claimInstruction,intakePrompt,saveDraft,surface,terminal,attemptStore=new Map()}){
  let busy=false;
+ const selectionOf=previous=>{
+  const session=previous.host.runtime.session;
+  const {provider,model}=session.model?workerSelection(session.model,previous.monitor.worker.provider):previous.monitor.worker;
+  return {surfaceId:previous.monitor.surfaceId,provider,model,thinkingLevel:session.thinkingLevel};
+ };
  const route=async({text,images,ctx})=>{
   if(busy)throw Error('프로젝트 전환이 이미 진행 중입니다.');
   const previous=getCurrent();let nextMonitor,nextHost,installed=false,rebound=false,claimed=false,record,targetResume;
@@ -67,5 +72,44 @@ export function createProjectRouter({getCurrent,setCurrent,facade,connect,create
    throw Error(error.message+(claimed?' · 작업 미전송 확인. 같은 지시를 다시 입력할 수 있습니다.':'')+(draftFile?' · 지시 보관: '+draftFile:''));
   }finally{busy=false;}
  };
- return {route,get busy(){return busy;}};
+ // /resume에서 다른 프로젝트의 Pi 세션을 선택했을 때 프로젝트와 세션을 함께 전환한다.
+ // route()와 같은 busy 락을 써서 전환 중 입력·창 닫기 보호·명령 전달 경계를 공유한다.
+ const resumeSession=async({project,session,isBusy,onAfterSwitch})=>{
+  if(busy)throw Error('프로젝트 전환이 이미 진행 중입니다.');
+  if(isBusy?.())throw Error('작업이 진행 중입니다. 끝난 뒤 /resume을 사용하세요.');
+  const previous=getCurrent();
+  if(!project?.id||!session?.key)throw Error('이어갈 프로젝트 또는 세션 정보가 없습니다.');
+  const selection=selectionOf(previous);
+  let nextMonitor,nextHost,installed=false,rebound=false;
+  busy=true;
+  try{
+   nextMonitor=await connect({...selection,projectId:project.id,resumeKey:session.key});
+   nextHost=await createHost({monitor:nextMonitor,freshSession:false,requireSessionFile:true,deferReady:true,awaitingInstruction:false,selection});
+   if(isBusy?.())throw Error('작업이 진행 중입니다. 끝난 뒤 /resume을 사용하세요.');
+   await previous.monitor.flush();
+   await facade.replace(nextHost.runtime);
+   rebound=true;
+   await nextHost.activate?.();
+   installed=true;setCurrent({host:nextHost,monitor:nextMonitor});
+   const cleanupErrors=[];
+   try{terminal.projectName=project.name.replace(/[\x00-\x1f\x7f]/g,'');terminal.setTitle(project.name);}catch(error){cleanupErrors.push(error.message);}
+   try{surface('ready',{...selection,projectId:project.id,workerId:nextMonitor.workerId,awaitingNewInstruction:false});}catch(error){cleanupErrors.push(error.message);}
+   try{await previous.host.close({disconnect:true});}catch(error){cleanupErrors.push(error.message);}
+   try{await previous.monitor.close();}catch(error){cleanupErrors.push(error.message);}
+   try{await previous.host.runtime.dispose();}catch(error){cleanupErrors.push(error.message);}
+   busy=false;
+   try{
+    nextHost.notify(`세션 이어가기: ${project.name}${session.title?' · '+session.title:''}`);
+    if(cleanupErrors.length)nextHost.notify('전환 후 정리 확인: '+cleanupErrors.join(' · '),'warning');
+   }catch{}
+   return {project,session};
+  }catch(error){
+   if(installed){try{nextHost.notify('전환 후 정리 오류: '+error.message,'error');}catch{}return {project,session};}
+   if(rebound)try{await facade.replace(previous.host.runtime);}catch(rollbackError){error.message+=' · 화면 복원 오류: '+rollbackError.message;}
+   if(nextHost){await nextHost.close({disconnect:true}).catch(()=>{});await nextHost.runtime.dispose().catch(()=>{});}
+   else if(nextMonitor)await nextMonitor.close().catch(()=>{});
+   throw error;
+  }finally{busy=false;onAfterSwitch?.();}
+ };
+ return {route,resumeSession,get busy(){return busy;}};
 }
