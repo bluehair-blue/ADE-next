@@ -119,6 +119,36 @@ test('with AGY first, its answer ends the review without opening the runtime, an
  const plain=sink();await main(['--ask','q'],{stdin:pipedInput(''),stdout:sink(),stderr:plain,runtimeFactory:fakeRuntime([ok('x')]).factory});assert.doesNotMatch(plain.text,/AGY/);
 });
 
+test('with Claude CLI first, a Claude review answers on the subscription, and a failed login is named before the usual connection answers',async()=>{
+ const asked=[];let opened=0;
+ const stdout=sink(),stderr=sink();
+ const code=await main(['--ask','경계 조건','--model','claude/claude-fable-5-2'],{stdin:pipedInput('+diff line\n'),stdout,stderr,runtimeFactory:async options=>{opened++;return fakeRuntime([ok('never')]).factory(options);},
+  claudeCliFirst:async input=>{asked.push(input);return {status:'ok',model:'claude-fable-5-2',text:'결론: CLI가 봄',usage:{input_tokens:20,output_tokens:4},weeklyRemaining:0.62};}});
+ assert.equal(code,0);assert.equal(stdout.text,'결론: CLI가 봄\n');assert.equal(opened,0);
+ assert.deepEqual([asked[0].provider,asked[0].model,asked[0].thinking],['anthropic','claude-fable-5-2','high'],'the connection id is resolved to its provider');
+ assert.equal(asked[0].systemPrompt,REVIEW_SYSTEM_PROMPT,'the CLI takes the reviewer rules as its system prompt');assert.match(asked[0].prompt,/^검토 요청:\n경계 조건/);assert.match(asked[0].prompt,/1\| \+diff line/);
+ assert.match(stderr.text,/^검토 비서: Claude CLI 구독\/claude-fable-5-2 · 추론 high · [\d.]+초 · 주간 잔여 62% · usage \{"input_tokens":20,"output_tokens":4\}\n$/);
+ const fallback=fakeRuntime([ok('결론: 기존 연결이 봄')]),out=sink(),err=sink();
+ assert.equal(await main(['--ask','q','--model','claude/claude-fable-5-2'],{stdin:pipedInput(''),stdout:out,stderr:err,runtimeFactory:fallback.factory,
+  claudeCliFirst:async()=>({status:'logged_out',model:'claude-fable-5-2',message:'Failed to authenticate: this login reached its time limit and cannot be renewed.\nRun `claude auth login`'})}),0);
+ assert.equal(out.text,'결론: 기존 연결이 봄\n');assert.deepEqual(fallback.state.models,[['claude','claude-fable-5-2']]);
+ assert.match(err.text,/^검토 비서: Claude CLI 로그인 없음 · 기존 연결 사용 \(Failed to authenticate: this login reached its time limit and cannot be renewed\. Run `claude auth login`\)\n검토 비서: claude\/claude-fable-5-2 · 경로 기존 연결 직접/);
+ // CLI 쪽에서 예외가 나도 기존 연결이 답한다. 잘린 답은 받은 데까지 내고 알린다.
+ const thrown=fakeRuntime([ok('결론: 넘어옴')]),thrownOut=sink(),thrownErr=sink();
+ assert.equal(await main(['--ask','q','--model','claude/claude-fable-5-2'],{stdin:pipedInput(''),stdout:thrownOut,stderr:thrownErr,runtimeFactory:thrown.factory,claudeCliFirst:async()=>{throw new Error('quota file locked');}}),0);
+ assert.equal(thrownOut.text,'결론: 넘어옴\n');assert.match(thrownErr.text,/^검토 비서: Claude CLI 오류 · 기존 연결 사용 \(quota file locked\)\n/);
+ const cutErr=sink();await main(['--ask','q','--model','claude/claude-fable-5-2'],{stdin:pipedInput(''),stdout:sink(),stderr:cutErr,claudeCliFirst:async()=>({status:'ok',model:'claude-fable-5-2',text:'결론: 길',usage:{},truncated:true})});
+ assert.match(cutErr.text,/답이 출력 길이 한도에서 잘렸습니다/);
+ // 맞는 구독이 실패하면 다음 구독을 시도하지 않고 기존 연결로 간다.
+ const afterAgy=[];await main(['--ask','q'],{stdin:pipedInput(''),stdout:sink(),stderr:sink(),runtimeFactory:fakeRuntime([ok('x')]).factory,agyFirst:async()=>({status:'timeout',model:'gemini-4-neon-high',message:'느림'}),claudeCliFirst:async input=>{afterAgy.push(input);return {status:'skipped'};}});
+ assert.deepEqual(afterAgy,[]);
+ // Gemini 검토는 Claude CLI를 건너뛴다(설정에서 켜도 공급자가 다르면 'skipped').
+ const geminiAsked=[];await main(['--ask','q'],{stdin:pipedInput(''),stdout:sink(),stderr:sink(),runtimeFactory:fakeRuntime([ok('x')]).factory,claudeCliFirst:async input=>{geminiAsked.push(input.provider);return {status:'skipped'};}});
+ assert.deepEqual(geminiAsked,['google-vertex']);
+ // 설정에서 켜지 않으면 Claude CLI를 찾지도 알리지도 않는다(검사 설정에는 routing.claudeCliFirst가 없다).
+ const plain=sink();await main(['--ask','q','--model','claude/claude-fable-5-2'],{stdin:pipedInput(''),stdout:sink(),stderr:plain,runtimeFactory:fakeRuntime([ok('x')]).factory});assert.doesNotMatch(plain.text,/Claude CLI/);
+});
+
 test('CLI exit codes: usage and input errors are 2, model failure is 1',async t=>{
  const root=tempDir(t);
  for(const argv of [[],['--file','x'],['--ask','q','--unknown'],['--ask','q','--file',path.join(root,'missing.txt')]]){

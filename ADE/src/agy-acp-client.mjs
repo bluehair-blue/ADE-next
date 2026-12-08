@@ -61,6 +61,7 @@ export function createAgyAcpClient({
   resumeSessionId = null,
   verifyResume = null,
   env = process.env,
+  extraEnv = {},
   onUpdate = () => {},
   onGuardBlock = () => {},
   onStderr = () => {},
@@ -182,7 +183,8 @@ export function createAgyAcpClient({
     if (child) return;
     child = spawnImpl(exe, ['acp', '--disable-telemetry'], {
       cwd,
-      env: agyEnvironment(env),
+      // AGY 전역 명령 훅이 ADE가 띄운 세션을 이 환경 변수로 알아본다.
+      env: { ...agyEnvironment(env), ADE_AGY_ACP: '1', ...extraEnv },
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });

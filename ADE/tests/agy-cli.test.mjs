@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
-import {agyModelId,agyEnvironment,agyExecutable,readAgyResult,runAgyTurn,tryAgyFirst,agyBlockedUntil,agyFallbackLabel,AGY_RETRY_MS,AGY_RECHECK_MS,parseAgyUsage,recordAgyUsage,readAgyWeeklyQuota,agyWeeklyReserveBlock,refreshAgyUsageInBackground} from '../src/agy-cli.mjs';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {agyModelId,agyEnvironment,agyExecutable,readAgyResult,runAgyTurn,tryAgyFirst,agyBlockedUntil,agyFallbackLabel,AGY_RETRY_MS,AGY_RECHECK_MS,parseAgyUsage,probeAgyUsage,recordAgyUsage,readAgyWeeklyQuota,agyWeeklyReserveBlock,refreshAgyUsageInBackground} from '../src/agy-cli.mjs';
+import {buildAgyUsageReceipt,readAgyUsageToFile,EXIT_OK,EXIT_ERROR,EXIT_NEEDS_LOGIN,EXIT_MISSING} from '../../cli-usage/read-agy.mjs';
 
 function tempDir(t){const root=fs.mkdtempSync(path.join(os.tmpdir(),'ade-agy-test-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));return root;}
 const resultLine=result=>JSON.stringify({event:'result',result})+'\n';
@@ -203,4 +206,113 @@ test('AGY weekly quota parser and 20% reserve guard ignore 5h drops and block on
  await refreshAgyUsageInBackground({exe:'agy.exe',runtimeDir,reserveRatio:0.2,force:true,now:()=>now,probe:async()=>{probes++;return {ok:true,usage:parsed};}});
  await refreshAgyUsageInBackground({exe:'agy.exe',runtimeDir,reserveRatio:0.2,now:()=>now+10_000,probe:async()=>{probes++;return {ok:true,usage:parsed};}});
  assert.equal(probes,1);
+});
+
+test('probeAgyUsage classifies success, missing executable, timeout, logged-out stderr/stdout JSON, and parse failure',async()=>{
+ const makeProbeSpawn=({stdout='',stderr='',code=0,hang=false,throwError=null,emitError=null}={})=>{
+  const kills=[];
+  const spawnImpl=(exe,args)=>{
+   if(exe==='taskkill.exe'){kills.push(args);return new EventEmitter();}
+   if(throwError)throw throwError;
+   const child=Object.assign(new EventEmitter(),{pid:4343,stdout:new PassThrough(),stderr:new PassThrough(),stdin:new PassThrough(),kill:()=>{kills.push('kill');}});
+   child.stdin.on('finish',()=>{
+    if(emitError){setImmediate(()=>child.emit('error',emitError));return;}
+    if(hang)return;child.stderr.end(stderr);child.stdout.on('end',()=>setImmediate(()=>child.emit('close',code)));child.stdout.end(stdout);
+   });
+   return child;
+  };
+  return {spawnImpl,kills};
+ };
+ assert.deepEqual(await probeAgyUsage({exe:null}),{ok:false,reason:'missing',message:'AGY 실행 파일이 없습니다.'});
+ const okPayload=JSON.stringify({status:'SUCCESS',command:{name:'usage',data:{groups:[{name:'Gemini Models',buckets:[
+  {id:'gemini-weekly',window:'weekly',remaining_fraction:0.8706,reset_time:'2026-12-12T23:26:55Z'},
+  {id:'gemini-5h',window:'5h',remaining_fraction:0.8328,reset_time:'2026-12-07T05:40:12Z'},
+ ]}]}}});
+ const okRes=await probeAgyUsage({exe:'agy.exe',spawnImpl:makeProbeSpawn({stdout:okPayload}).spawnImpl});
+ assert.equal(okRes.ok,true);
+ assert.equal(okRes.usage.weekly.remaining,0.8706);
+ assert.equal(okRes.usage.fiveHour.remaining,0.8328);
+
+ const loggedOutStderr=await probeAgyUsage({exe:'agy.exe',spawnImpl:makeProbeSpawn({stderr:'Error: user is not logged in. Run agy login.',code:1}).spawnImpl});
+ assert.equal(loggedOutStderr.ok,false);assert.equal(loggedOutStderr.reason,'logged_out');
+
+ const loggedOutJson=await probeAgyUsage({exe:'agy.exe',spawnImpl:makeProbeSpawn({stdout:JSON.stringify({status:'ERROR',error:'Not logged in to Antigravity'}),code:1}).spawnImpl});
+ assert.equal(loggedOutJson.ok,false);assert.equal(loggedOutJson.reason,'logged_out');
+
+ const loggedOutNested=await probeAgyUsage({exe:'agy.exe',spawnImpl:makeProbeSpawn({stdout:JSON.stringify({result:{error:'Not logged in'}}),code:1}).spawnImpl});
+ assert.equal(loggedOutNested.ok,false);assert.equal(loggedOutNested.reason,'logged_out');
+
+ const loggedOutMixed=await probeAgyUsage({exe:'agy.exe',spawnImpl:makeProbeSpawn({stdout:JSON.stringify({error:'command failed'}),stderr:'Not logged in',code:1}).spawnImpl});
+ assert.equal(loggedOutMixed.ok,false);assert.equal(loggedOutMixed.reason,'logged_out');
+
+ const badRes=await probeAgyUsage({exe:'agy.exe',spawnImpl:makeProbeSpawn({stdout:'not-json',stderr:'network error',code:1}).spawnImpl});
+ assert.equal(badRes.ok,false);assert.equal(badRes.reason,'failed');assert.match(badRes.message,/network error/);
+
+ const enoent=Object.assign(new Error('spawn ENOENT'),{code:'ENOENT'});
+ const missingRes=await probeAgyUsage({exe:'agy.exe',spawnImpl:makeProbeSpawn({throwError:enoent}).spawnImpl});
+ assert.equal(missingRes.ok,false);assert.equal(missingRes.reason,'missing');
+ const asyncMissingRes=await probeAgyUsage({exe:'agy.exe',spawnImpl:makeProbeSpawn({emitError:enoent}).spawnImpl});
+ assert.equal(asyncMissingRes.ok,false);assert.equal(asyncMissingRes.reason,'missing');
+
+ const hanging=makeProbeSpawn({hang:true});
+ const timedOut=await probeAgyUsage({exe:'agy.exe',timeoutMs:40,spawnImpl:hanging.spawnImpl});
+ assert.equal(timedOut.ok,false);assert.equal(timedOut.reason,'timeout');assert.ok(hanging.kills.length>0);
+});
+
+test('read-agy builds widget usage receipts for 5h/weekly, epoch 0, missing reset, partial windows, and maps failure exit codes',async t=>{
+ const dir=tempDir(t);
+ const fixedNow=new Date('2026-12-07T03:00:00.000Z');
+ const full=buildAgyUsageReceipt({
+  fiveHour:{remaining:0.832836,resetAt:Date.parse('2026-12-07T05:40:12Z'),resetTime:'2026-12-07T05:40:12Z'},
+  weekly:{remaining:0.870655,resetAt:Date.parse('2026-12-12T23:26:55Z'),resetTime:'2026-12-12T23:26:55Z'},
+ },{now:fixedNow});
+ assert.deepEqual(full,{
+  schemaVersion:1,provider:'agy',kind:'subscription',status:'ok',observedAt:'2026-12-07T03:00:00.000Z',
+  windows:[
+   {label:'5시간',usedPercent:17,resetAt:'2026-12-07T05:40:12.000Z',resetLabel:null},
+   {label:'주간',usedPercent:13,resetAt:'2026-12-12T23:26:55.000Z',resetLabel:null},
+  ],
+  detail:'5시간 17% · 주간 13%',source:'agy_cli_usage',
+ });
+
+ // epoch 0(1970-01-01)은 '첫 사용부터 시작', reset_time 누락은 resetLabel=null, 단일 창은 partial.
+ const partial=buildAgyUsageReceipt({
+  fiveHour:{remaining:1,resetAt:null,resetTime:'1970-01-01T00:00:00Z'},
+  weekly:null,
+ },{now:fixedNow});
+ assert.equal(partial.status,'partial');
+ assert.equal(partial.detail,'5시간 0%');
+ assert.deepEqual(partial.windows,[{label:'5시간',usedPercent:0,resetAt:null,resetLabel:'첫 사용부터 시작'}]);
+
+ const noReset=buildAgyUsageReceipt({
+  fiveHour:{remaining:0.5,resetAt:null,resetTime:null},
+  weekly:{remaining:0.2,resetAt:null,resetTime:'invalid'},
+ },{now:fixedNow});
+ assert.equal(noReset.status,'ok');
+ assert.equal(noReset.windows[0].resetLabel,null);
+ assert.equal(noReset.windows[1].resetLabel,null);
+
+ const dest=path.join(dir,'usage-agy.json');
+ const wrote=await readAgyUsageToFile(dest,{exe:'agy.exe',now:()=>fixedNow,probe:async()=>({ok:true,usage:{
+  fiveHour:{remaining:0.832836,resetAt:Date.parse('2026-12-07T05:40:12Z'),resetTime:'2026-12-07T05:40:12Z'},
+  weekly:{remaining:0.870655,resetAt:Date.parse('2026-12-12T23:26:55Z'),resetTime:'2026-12-12T23:26:55Z'},
+ }})});
+ assert.equal(wrote.ok,true);assert.equal(wrote.exitCode,EXIT_OK);
+ assert.deepEqual(JSON.parse(fs.readFileSync(dest,'utf8')),full);
+ assert.deepEqual(fs.readdirSync(dir),['usage-agy.json'],'no temp files left behind');
+
+ assert.equal((await readAgyUsageToFile(dest,{exe:null})).exitCode,EXIT_MISSING);
+ assert.equal((await readAgyUsageToFile(dest,{exe:'agy.exe',probe:async()=>({ok:false,reason:'logged_out',message:'not logged in'})})).exitCode,EXIT_NEEDS_LOGIN);
+ assert.equal((await readAgyUsageToFile(dest,{exe:'agy.exe',probe:async()=>({ok:false,reason:'failed',message:'boom'})})).exitCode,EXIT_ERROR);
+ await assert.rejects(()=>readAgyUsageToFile('relative.json',{exe:'agy.exe'}));
+
+ // CLI 진입점(isMain) 실행 시 ADE_AGY_EXE가 없는 경로면 실제 agy.exe로 넘어가지 않고 EXIT_MISSING(3)으로 끝난다.
+ const script=path.resolve(import.meta.dirname,'..','..','cli-usage','read-agy.mjs');
+ const missingExe=path.join(dir,'no-such-agy.exe');
+ const cliOut=path.join(dir,'cli-out.json');
+ await assert.rejects(
+  promisify(execFile)(process.execPath,[script,cliOut],{env:{...process.env,ADE_AGY_EXE:missingExe},windowsHide:true}),
+  error=>error.code===EXIT_MISSING&&/AGY usage unavailable/.test(error.stderr)
+ );
+ assert.equal(fs.existsSync(cliOut),false);
 });

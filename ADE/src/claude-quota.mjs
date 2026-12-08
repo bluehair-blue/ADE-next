@@ -128,7 +128,8 @@ export function readClaudeQuotaSummary(runtimeDir, { now = Date.now(), reserveRa
 }
 
 const RATE_LIMIT_ERROR = /rate.?limit|hit your limit|usage limit|quota|overloaded|429|529|credit balance|out of credits/i;
-const AUTH_ERROR = /not logged in|login required|authentication|invalid api key|unauthorized|please run.*login/i;
+// 만료된 로그인은 "Failed to authenticate: this login reached its time limit ... Run `claude auth login`" 꼴이다(2026-12-07 위임 워커 로그).
+const AUTH_ERROR = /not logged in|login required|authentication|failed to authenticate|invalid api key|unauthorized|claude auth login|please run.*login/i;
 
 export function classifyClaudeError(error) {
   const message = String(error?.message || error || '');
@@ -149,6 +150,8 @@ const REASON = {
   exhausted: 'Claude CLI 한도 소진',
   logged_out: 'Claude CLI 로그인 없음',
   missing: 'Claude CLI 실행 파일 없음',
+  timeout: 'Claude CLI 응답 지연',
+  empty: 'Claude CLI 빈 응답',
   failed: 'Claude CLI 오류',
 };
 

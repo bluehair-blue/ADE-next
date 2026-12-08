@@ -36,6 +36,7 @@ Rename-Item settings\.env.example .env
 | `widget.monitor` | 위젯을 표시할 모니터. `"primary"`(주 모니터), 번호(`2`는 `\\.\DISPLAY2`), 또는 장치 이름을 받습니다. 없는 모니터를 적으면 주 모니터에 표시합니다. 장치 이름은 `app\AdeNext.exe --print-settings`의 `screens`에서 확인할 수 있으며, 변경 후 위젯을 다시 시작해야 적용됩니다 | `primary` |
 | `widget.todo.source` | '오늘의 할 일' JSON 파일 경로. 비우면 할 일 영역을 표시하지 않습니다([할 일 형식](../안내/할%20일%20형식.md)) | 비움 |
 | `widget.usage` | 사용량 막대 목록. 항목마다 `id`(`data/usage-<id>.json`), `label`(표시 이름), 선택 `link`(클릭 시 열 URL)를 적습니다. 비우면 사용량 영역을 표시하지 않습니다 | 비움 |
+| `widget.taskbar` | 작업 표시줄 상시 사용량 위젯 설정(`enabled`, `position`: `"left"` 또는 `"right"`, `offset`: 0~2000 논리 픽셀). 다른 작업 표시줄 위젯·앱 아이콘·시스템 트레이와 겹치지 않는 빈 구간에 자동 배치됩니다 | 켜짐, `"left"`, `0` |
 
 워커와 Pi는 `workspaceRoot`, `roots`, `paths`에 등록된 폴더 내부만 다룹니다. 그 밖을 가리키는 경로와 심볼릭 링크·정션은 거부합니다.
 

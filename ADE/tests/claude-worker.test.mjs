@@ -69,6 +69,9 @@ test('reactive rate limit rejection blocks Claude CLI until resetsAt and clears 
   assert.equal(rememberClaudeExhausted(runtimeDir, { now, message: '429' }), now + CLAUDE_RETRY_MS);
   assert.equal(classifyClaudeError(new Error('Hit your usage limit (429)')), 'exhausted');
   assert.equal(classifyClaudeError(new Error('Please run claude auth login')), 'logged_out');
+  // 2026-12-07에 만료된 로그인이 '오류'로 분류돼 인계 표시에 원인이 드러나지 않았다.
+  assert.equal(classifyClaudeError(new Error('Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again')), 'logged_out');
+  assert.equal(classifyClaudeError(new Error('proxy could not authenticate the TLS certificate; run gh auth login for GitHub')), 'failed');
   assert.equal(classifyClaudeError(Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' })), 'missing');
 });
 

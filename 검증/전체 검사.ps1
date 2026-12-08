@@ -66,7 +66,7 @@ try {
         Invoke-Native 'dotnet' @('publish', 'src\AdeNext.csproj', '-c', 'Release', '-o', $candidateDir)
     }
 
-    foreach ($flag in @('--self-test', '--test-ade-integration', '--test-ade-launcher', '--test-monitor-target', '--test-design')) {
+    foreach ($flag in @('--self-test', '--test-ade-integration', '--test-ade-launcher', '--test-monitor-target', '--test-design', '--test-taskbar')) {
         if ($published) {
             [void](Invoke-Check "위젯 $flag" { Invoke-WinExeCheck $flag })
         }

@@ -14,7 +14,7 @@ Windows 바탕화면 오른쪽에 고정되는 작은 위젯과, 프로젝트마
 | .NET 10 SDK | 첫 설치에서 화면 조작 도우미(`AdeDesktop.exe`)를 빌드합니다. Desktop Runtime 10도 함께 설치됩니다. `winget install Microsoft.DotNet.SDK.10` |
 | GitHub CLI와 로그인 | 비공개 저장소 복제와 위젯 Release 내려받기에 사용합니다. `winget install GitHub.cli` 후 `gh auth login` |
 | WebView2 런타임 | 보통 기본 설치되어 있습니다. 없으면 `winget install Microsoft.EdgeWebView2Runtime` |
-| PowerShell 7.5 이상 | Claude 사용량 막대를 켤 때만 필요합니다. `winget install Microsoft.PowerShell` |
+| PowerShell 7.5 이상 | Claude·AGY 사용량 막대를 켤 때만 필요합니다. `winget install Microsoft.PowerShell` |
 
 ## 설치
 
@@ -70,8 +70,8 @@ Windows 바탕화면 오른쪽에 고정되는 작은 위젯과, 프로젝트마
 위젯은 지정한 모니터(`widget.monitor`, 기본값은 주 모니터) 작업 영역의 오른쪽 위에 고정되며, 모니터 배율에 맞춰 크기가 조절됩니다(100% 기준 폭 432px). 초기 상태에서는 제목 "ADE Next"와 **작업 시작** 버튼만 표시됩니다.
 
 - **오늘의 할 일:** `widget.todo.source`에 JSON 파일 경로를 지정하면 '내가 할 일'과 '에이전트가 이어갈 일'을 표시하고, 파일이 바뀔 때마다 자동으로 다시 그립니다. 위젯은 파일을 읽기만 하므로 직접 편집하거나 다른 도구로 갱신할 수 있습니다.
-- **사용량:** `widget.usage`에 등록한 항목마다 `data/usage-<id>.json`을 읽어 남은 한도를 막대로 표시합니다. Claude Code 구독 사용량은 [Refresh-ClaudeUsage.ps1](Refresh-ClaudeUsage.ps1)로 조회할 수 있습니다.
-- 두 파일의 형식, 예시, Claude 사용량 설정 방법은 [할 일 형식](안내/할%20일%20형식.md)을 참고하세요.
+- **사용량:** `widget.usage`에 등록한 항목마다 `data/usage-<id>.json`을 읽어 남은 한도를 막대로 표시합니다. Claude Code 구독 사용량은 [Refresh-ClaudeUsage.ps1](Refresh-ClaudeUsage.ps1), AGY 구독 사용량은 [Refresh-AgyUsage.ps1](Refresh-AgyUsage.ps1)로 조회할 수 있습니다.
+- 두 파일의 형식, 예시, Claude·AGY 사용량 설정 방법은 [할 일 형식](안내/할%20일%20형식.md)을 참고하세요.
 - 위젯이나 알림 영역 아이콘을 오른쪽 클릭하면 관제 열기, 최근 세션, 작업 시작, 할 일 갱신 일시정지(할 일 출처가 설정된 경우), 보이기·숨기기, 폴더 열기, 종료 메뉴가 열립니다. `Ctrl+Shift+M`으로 관제 화면을 바로 열 수 있습니다.
 - 수동 켜기·끄기: 저장소 루트에서 `powershell -NoProfile -ExecutionPolicy Bypass -File Start-Widget.ps1`(종료는 `Stop-Widget.ps1`). 로그인 자동 시작을 다시 등록하려면 `Enable-Startup.ps1`을 실행합니다.
 - 색상은 [theme.json](theme.json)의 OKLCH 값으로 정의되어 있으며, 수정 후 위젯을 다시 실행하면 반영됩니다.

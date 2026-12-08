@@ -24,12 +24,18 @@
     "quotaReserveRatio": 0.2
   },
   "claudeExe": "",
+  "agyExe": "",
   "widget": {
     "font": "",
     "monitor": "primary",
     "todo": {
       "source": ""
     },
-    "usage": []
+    "usage": [],
+    "taskbar": {
+      "enabled": true,
+      "position": "left",
+      "offset": 0
+    }
   }
 }

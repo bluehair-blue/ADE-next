@@ -1,7 +1,9 @@
 // Pi 메인(디렉터) 턴을 수정 없는 AGY ACP 하네스(구독 할당량 우선)로 실행하고,
 // 주간 잔여량이 20% 미만이거나 오류가 나면 기존 Pi 런타임(Copilot → Vertex)으로 자연스럽게 인계한다.
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { listenOnSafePort } from './safe-port.mjs';
 import {
@@ -26,7 +28,59 @@ import {
 
 const AGY_MAIN_PROVIDERS = ['google-vertex', 'google', 'github-copilot'];
 const EXCLUDED_NATIVE_TOOLS = new Set(['terminal', 'read', 'write', 'edit', 'grep', 'find', 'ls']);
+const DETACHABLE_TOOLS = new Set(['delegate_tasks', 'consult_models']);
+export const WAIT_ADE_TOOL_NAME = 'wait_for_ade_task';
+// AGY 기본 MCP 호출 제한(180초)에 걸리기 전에 워커를 살려 둔 채 대기를 분할하는 기본 경계(150초).
+export const DEFAULT_BRIDGE_SOFT_TIMEOUT_MS = 150_000;
+export const DEFAULT_GLOBAL_MCP_VERIFY_MS = 5_000;
 export const AGY_SESSION_ENTRY_TYPE = 'ade_agy_session';
+
+const normalizeComparePath = p => {
+  const resolved = path.resolve(String(p || ''));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+
+/**
+ * AGY 전역 mcp_config.json에 이 ADE의 `ade` MCP 서버가 3분 초과 타임아웃(또는 -1 무제한)으로
+ * 등록돼 있는지 확인한다. 설정돼 있으면 ACP session/new의 mcpServers로 덮어쓰지 않고 전역 설정을 쓴다.
+ */
+export function readConfiguredAdeMcp({
+  configFile = path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json'),
+  scriptPath = path.join(import.meta.dirname, 'ade-mcp.mjs'),
+} = {}) {
+  if (!configFile) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(configFile, 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    return null;
+  }
+  const entry = parsed?.mcpServers?.ade;
+  if (!entry || typeof entry !== 'object' || entry.disabled) return null;
+  if (typeof entry.command !== 'string' || !entry.command.trim()) return null;
+  if (!Array.isArray(entry.args)) return null;
+  const expectedScript = normalizeComparePath(scriptPath);
+  const pointsHere = entry.args.some(arg => typeof arg === 'string' && normalizeComparePath(arg) === expectedScript);
+  if (!pointsHere) return null;
+  if (typeof entry.timeoutSeconds !== 'number' || !Number.isFinite(entry.timeoutSeconds)) return null;
+  if (entry.timeoutSeconds >= 0 && entry.timeoutSeconds <= 180) return null;
+  return {
+    configured: true,
+    timeoutSeconds: entry.timeoutSeconds,
+    softTimeoutMs: entry.timeoutSeconds < 0 ? 0 : Math.max(30_000, entry.timeoutSeconds * 1000 - 30_000),
+  };
+}
+
+function stableJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
+  return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + stableJson(value[k])).join(',') + '}';
+}
+
+function contentToText(content) {
+  if (!Array.isArray(content)) return '';
+  return content.map(item => (typeof item?.text === 'string' ? item.text : '')).filter(Boolean).join('\n');
+}
 
 const promptHashOf = text => crypto.createHash('sha256').update(String(text || '')).digest('hex').slice(0, 16);
 const piSessionIdOf = session => {
@@ -122,7 +176,21 @@ function normalizeAcpToolArgs(raw) {
 // AGY는 명령 허가가 거절되면 모델에게 사유를 돌려주지 않고 그 자리에서 턴을 끝낸다(1.5.x 실측: 거절로 답하든 오류로 답하든 end_turn).
 // 같은 세션에 사유를 실어 다시 지시하면 이어간다. 막힌 명령을 되풀이하는 모델이 끝없이 돌지 않게 횟수를 둔다.
 const MAX_GUARD_CONTINUATIONS = 3;
+const MAX_DETACHED_CONTINUATIONS = 6;
 const REFUSED_COMMAND_LIMIT = 2000;
+
+/** 분리된 위임/협의 작업이 호스트에서 끝난 뒤 디렉터 턴을 이어가게 하는 지시. */
+export function detachedContinuationPrompt(completed) {
+  const sections = completed.map(({ waitId, toolName, result }) => {
+    const body = contentToText(result?.content) || '(empty result)';
+    return `=== ${toolName} (waitId: ${waitId}, status: ${result?.isError ? 'error' : 'ok'}) ===\n${body}`;
+  });
+  return [
+    'The background ADE tool call(s) from your previous step have now finished and their full results are below.',
+    'Continue your task using these results. Do not re-run the same delegation or consultation.',
+    ...sections,
+  ].join('\n\n');
+}
 
 /** 명령 차단으로 끊긴 턴을 이어가게 하는 지시. blocks는 onGuardBlock이 받은 {command, verdict}들이다. */
 export function guardContinuationPrompt(blocks) {
@@ -190,14 +258,178 @@ export function buildPriorContextPreface(existingMessages, maxTurnsOrOptions = 6
 /**
  * Pi 메인 안의 ADE 전용 도구(delegate_tasks, consult_models, conclude_consultation, team_status, preview 등)를
  * AGY ACP가 호출할 수 있는 로컬 HTTP-백엔드 stdio MCP 서버로 노출한다.
+ * 장시간 작업(delegate_tasks, consult_models)은 AGY MCP 취소나 softTimeoutMs에서 워커를 죽이지 않고 분리 유지한다.
  */
-export async function createAdeToolBridge({ getTools, onToolUpdate = () => {} }) {
+export async function createAdeToolBridge({ getTools, onToolUpdate = () => {}, softTimeoutMs = 0 }) {
   const token = crypto.randomBytes(32).toString('hex');
   const callsInFlight = new Map();
+  const detachedCalls = new Map();
+  const toolsListWaiters = new Set();
   const bridgeController = new AbortController();
   let toolsListCount = 0;
+  let currentSoftTimeoutMs = softTimeoutMs;
 
   const exposedTools = () => (getTools?.() ?? []).filter(tool => tool?.name && !EXCLUDED_NATIVE_TOOLS.has(tool.name));
+  const waitToolSchema = {
+    name: WAIT_ADE_TOOL_NAME,
+    description: 'Continue waiting for a long-running ADE task (delegate_tasks or consult_models) that returned status="running" or timed out at the MCP layer without cancelling the worker. Pass waitId if provided, or omit it to wait for the active background task.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        waitId: { type: 'string', description: 'Optional waitId from a previous running checkpoint.' },
+      },
+      additionalProperties: false,
+    },
+  };
+
+  const notifyToolsList = () => {
+    for (const waiter of [...toolsListWaiters]) waiter();
+  };
+
+  const activeDetachedList = () => [...detachedCalls.values()].filter(e => !e.delivered);
+
+  const runningCheckpoint = entry => ({
+    content: [{
+      type: 'text',
+      text: JSON.stringify({
+        status: 'running',
+        waitId: entry.waitId,
+        tool: entry.toolName,
+        elapsedSeconds: Math.round((Date.now() - entry.startedAt) / 1000),
+        guidance: `The ${entry.toolName} call is still running in the background and was NOT cancelled. Do NOT call ${entry.toolName} again with the same task. Call ${WAIT_ADE_TOOL_NAME} with waitId="${entry.waitId}" to continue waiting for its result.`,
+      }),
+    }],
+    isError: false,
+  });
+
+  function startDetachableCall(tool, args) {
+    const signature = `${tool.name}:${stableJson(args)}`;
+    // 동일 인자 중복 위임(또는 실행 중인 협의 중복 호출)은 새 워커를 띄우지 않고 기존 실행에 합류한다.
+    const existing = activeDetachedList().find(e => e.signature === signature || (tool.name === 'consult_models' && e.toolName === 'consult_models' && !e.settled));
+    if (existing) return existing;
+
+    const waitId = `wait-${crypto.randomUUID().slice(0, 12)}`;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([bridgeController.signal, controller.signal]);
+    const toolCallId = crypto.randomUUID();
+    const entry = {
+      waitId,
+      toolName: tool.name,
+      signature,
+      startedAt: Date.now(),
+      controller,
+      settled: false,
+      result: null,
+      delivered: false,
+      promise: null,
+    };
+    entry.promise = Promise.resolve()
+      .then(() => tool.execute(toolCallId, args, signal, partial => {
+        try { onToolUpdate({ toolCallId, toolName: tool.name, partialResult: partial }); } catch {}
+      }))
+      .then(output => ({ content: output?.content ?? [{ type: 'text', text: '' }], isError: !!output?.details?.isError }))
+      .catch(error => ({ content: [{ type: 'text', text: error?.message || String(error) }], isError: true }))
+      .then(settledResult => {
+        entry.settled = true;
+        entry.result = settledResult;
+        return settledResult;
+      });
+    detachedCalls.set(waitId, entry);
+    return entry;
+  }
+
+  async function waitForEntry(entry, callKey, timeoutMs) {
+    const waiterController = new AbortController();
+    callsInFlight.set(callKey, waiterController);
+    try {
+      if (entry.settled) {
+        return { kind: 'settled', entry, waiterSignal: waiterController.signal };
+      }
+      const outcome = await new Promise(resolve => {
+        let done = false;
+        let timer;
+        const finish = value => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          waiterController.signal.removeEventListener('abort', onWaiterAbort);
+          bridgeController.signal.removeEventListener('abort', onBridgeAbort);
+          resolve(value);
+        };
+        const onWaiterAbort = () => finish('waiter_cancelled');
+        const onBridgeAbort = () => finish('bridge_closed');
+        waiterController.signal.addEventListener('abort', onWaiterAbort, { once: true });
+        bridgeController.signal.addEventListener('abort', onBridgeAbort, { once: true });
+        if (timeoutMs > 0) timer = setTimeout(() => finish('soft_timeout'), timeoutMs);
+        entry.promise.then(() => finish('settled'));
+      });
+      return { kind: outcome, entry, waiterSignal: waiterController.signal };
+    } finally {
+      if (callsInFlight.get(callKey) === waiterController) callsInFlight.delete(callKey);
+    }
+  }
+
+  function appendPendingWaits(result) {
+    const pending = activeDetachedList();
+    if (!pending.length || result?.isError || !Array.isArray(result?.content) || !result.content.length) return result;
+    const first = result.content[0];
+    if (first?.type !== 'text' || typeof first.text !== 'string') return result;
+    try {
+      const parsed = JSON.parse(first.text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return result;
+      parsed.pendingWaits = pending.map(e => ({
+        waitId: e.waitId,
+        tool: e.toolName,
+        status: e.settled ? 'completed' : 'running',
+        elapsedSeconds: Math.round((Date.now() - e.startedAt) / 1000),
+      }));
+      return { ...result, content: [{ ...first, text: JSON.stringify(parsed) }, ...result.content.slice(1)] };
+    } catch {
+      return result;
+    }
+  }
+
+  async function abortTurnCalls(settleTimeoutMs = 5_000) {
+    for (const c of callsInFlight.values()) c.abort();
+    callsInFlight.clear();
+    const entries = [...detachedCalls.values()];
+    detachedCalls.clear();
+    for (const entry of entries) {
+      entry.delivered = true;
+      entry.controller.abort();
+    }
+    if (!entries.length) return;
+    let timer;
+    await Promise.race([
+      Promise.allSettled(entries.map(e => e.promise)),
+      new Promise(resolve => { timer = setTimeout(resolve, settleTimeoutMs); timer.unref?.(); }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  async function awaitDetached(signal) {
+    const entries = activeDetachedList();
+    if (!entries.length) return [];
+    if (signal?.aborted || bridgeController.signal.aborted) {
+      await abortTurnCalls();
+      return [];
+    }
+    const onAbort = () => { void abortTurnCalls(); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      await Promise.allSettled(entries.map(e => e.promise));
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+    if (signal?.aborted || bridgeController.signal.aborted) return [];
+    const collected = [];
+    for (const entry of entries) {
+      if (entry.delivered || !entry.settled) continue;
+      entry.delivered = true;
+      detachedCalls.delete(entry.waitId);
+      collected.push({ waitId: entry.waitId, toolName: entry.toolName, result: entry.result });
+    }
+    return collected;
+  }
 
   const server = http.createServer(async (req, res) => {
     if (req.method !== 'POST' || req.headers.authorization !== `Bearer ${token}`) {
@@ -216,6 +448,7 @@ export async function createAdeToolBridge({ getTools, onToolUpdate = () => {} })
       }
       const r = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       let result;
+      let onResponseSent = null;
       if (r.method === 'notifications/cancelled') {
         callsInFlight.get(r.params?.requestId)?.abort();
         res.end('{}');
@@ -223,38 +456,86 @@ export async function createAdeToolBridge({ getTools, onToolUpdate = () => {} })
       }
       if (r.method === 'tools/list') {
         toolsListCount++;
-        result = {
-          tools: exposedTools().map(t => ({
-            name: t.name,
-            description: t.description || '',
-            inputSchema: t.parameters || { type: 'object', properties: {} },
-          })),
-        };
+        notifyToolsList();
+        const tools = exposedTools().map(t => ({
+          name: t.name,
+          description: t.description || '',
+          inputSchema: t.parameters || { type: 'object', properties: {} },
+        }));
+        if (tools.some(t => DETACHABLE_TOOLS.has(t.name)) && !tools.some(t => t.name === WAIT_ADE_TOOL_NAME)) {
+          tools.push(waitToolSchema);
+        }
+        result = { tools };
       } else if (r.method === 'tools/call') {
         callKey = r.id ?? crypto.randomUUID();
         if (callsInFlight.has(callKey)) throw Error('Tool request id is already active');
-        const callController = new AbortController();
-        callsInFlight.set(callKey, callController);
-        const signal = AbortSignal.any([bridgeController.signal, callController.signal]);
-        const tool = exposedTools().find(t => t.name === r.params?.name);
-        if (!tool) throw Error(`Unknown ADE tool: ${r.params?.name}`);
-        const toolCallId = crypto.randomUUID();
-        try {
-          const output = await tool.execute(toolCallId, r.params?.arguments ?? {}, signal, partial => {
-            try { onToolUpdate({ toolCallId, toolName: tool.name, partialResult: partial }); } catch {}
-          });
-          result = { content: output?.content ?? [{ type: 'text', text: '' }], isError: !!output?.details?.isError };
-        } catch (error) {
-          result = { content: [{ type: 'text', text: error.message }], isError: true };
+        const toolName = r.params?.name;
+        const toolArgs = r.params?.arguments ?? {};
+        if (toolName === WAIT_ADE_TOOL_NAME) {
+          const requestedId = typeof toolArgs.waitId === 'string' && toolArgs.waitId.trim() ? toolArgs.waitId.trim() : null;
+          const active = activeDetachedList();
+          const entry = (requestedId ? detachedCalls.get(requestedId) : null)
+            ?? (requestedId && active.length === 1 ? active[0] : null)
+            ?? (!requestedId ? (active.find(e => !e.settled) ?? active[0]) : null);
+          if (!entry || entry.delivered) {
+            result = {
+              content: [{ type: 'text', text: JSON.stringify({ status: 'none', message: 'No active or pending ADE background task to wait for.' }) }],
+              isError: false,
+            };
+          } else {
+            const waited = await waitForEntry(entry, callKey, currentSoftTimeoutMs);
+            if (waited.kind === 'settled' && !waited.waiterSignal.aborted) {
+              result = entry.result;
+              onResponseSent = () => { entry.delivered = true; detachedCalls.delete(entry.waitId); };
+            } else if (waited.kind === 'soft_timeout') {
+              result = runningCheckpoint(entry);
+            } else {
+              result = { content: [{ type: 'text', text: 'Waiter cancelled; background task continues running.' }], isError: true };
+            }
+          }
+        } else {
+          const tool = exposedTools().find(t => t.name === toolName);
+          if (!tool) throw Error(`Unknown ADE tool: ${toolName}`);
+          if (DETACHABLE_TOOLS.has(tool.name)) {
+            const entry = startDetachableCall(tool, toolArgs);
+            const waited = await waitForEntry(entry, callKey, currentSoftTimeoutMs);
+            if (waited.kind === 'settled' && !waited.waiterSignal.aborted) {
+              result = entry.result;
+              onResponseSent = () => { entry.delivered = true; detachedCalls.delete(entry.waitId); };
+            } else if (waited.kind === 'soft_timeout') {
+              result = runningCheckpoint(entry);
+            } else {
+              result = { content: [{ type: 'text', text: 'MCP tool call cancelled; background task continues running.' }], isError: true };
+            }
+          } else {
+            const callController = new AbortController();
+            callsInFlight.set(callKey, callController);
+            const signal = AbortSignal.any([bridgeController.signal, callController.signal]);
+            const toolCallId = crypto.randomUUID();
+            try {
+              const output = await tool.execute(toolCallId, toolArgs, signal, partial => {
+                try { onToolUpdate({ toolCallId, toolName: tool.name, partialResult: partial }); } catch {}
+              });
+              result = { content: output?.content ?? [{ type: 'text', text: '' }], isError: !!output?.details?.isError };
+              if (tool.name === 'team_status') result = appendPendingWaits(result);
+            } catch (error) {
+              result = { content: [{ type: 'text', text: error.message }], isError: true };
+            }
+          }
         }
       } else {
         throw Error(`Unknown bridge method: ${r.method}`);
       }
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify(result));
+      if (!res.destroyed && !res.writableEnded) {
+        onResponseSent?.();
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(result));
+      }
     } catch (error) {
-      res.writeHead(500);
-      res.end(JSON.stringify({ error: error.message }));
+      if (!res.destroyed && !res.writableEnded) {
+        res.writeHead(500);
+        res.end(JSON.stringify({ error: error.message }));
+      }
     } finally {
       if (callKey !== undefined) callsInFlight.delete(callKey);
     }
@@ -262,23 +543,49 @@ export async function createAdeToolBridge({ getTools, onToolUpdate = () => {} })
 
   await listenOnSafePort(server, 0, '127.0.0.1');
   const port = server.address().port;
+  const bridgeUrl = `http://127.0.0.1:${port}`;
+  const envVars = { ADE_MCP_TOOL_URL: bridgeUrl, ADE_MCP_TOOL_TOKEN: token };
   const mcpServerSpec = {
     name: 'ade',
     command: process.execPath,
     args: [path.join(import.meta.dirname, 'ade-mcp.mjs')],
     env: [
-      { name: 'ADE_MCP_TOOL_URL', value: `http://127.0.0.1:${port}` },
+      { name: 'ADE_MCP_TOOL_URL', value: bridgeUrl },
       { name: 'ADE_MCP_TOOL_TOKEN', value: token },
     ],
   };
 
+  function waitForToolsList(afterCount, timeoutMs = DEFAULT_GLOBAL_MCP_VERIFY_MS) {
+    if (toolsListCount > afterCount) return Promise.resolve(true);
+    if (timeoutMs <= 0) return Promise.resolve(false);
+    return new Promise(resolve => {
+      let done = false;
+      const finish = ok => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        toolsListWaiters.delete(check);
+        resolve(ok);
+      };
+      const check = () => { if (toolsListCount > afterCount) finish(true); };
+      const timer = setTimeout(() => finish(toolsListCount > afterCount), timeoutMs);
+      toolsListWaiters.add(check);
+    });
+  }
+
   return {
     mcpServerSpec,
+    envVars,
     get toolsListCount() { return toolsListCount; },
+    get softTimeoutMs() { return currentSoftTimeoutMs; },
+    setSoftTimeoutMs(ms) { currentSoftTimeoutMs = Number.isFinite(ms) && ms > 0 ? ms : 0; },
+    waitForToolsList,
+    pendingDetached: activeDetachedList,
+    awaitDetached,
+    abortTurnCalls,
     async close() {
       bridgeController.abort();
-      for (const c of callsInFlight.values()) c.abort();
-      callsInFlight.clear();
+      await abortTurnCalls();
       server.closeAllConnections?.();
       await new Promise(resolve => server.close(resolve));
     },
@@ -315,6 +622,10 @@ export function installAgyMain({
   clientFactory = createAgyAcpClient,
   bridgeFactory = createAdeToolBridge,
   refreshUsage = refreshAgyUsageInBackground,
+  agyMcpConfigFile,
+  adeMcpScriptPath,
+  softTimeoutMs = DEFAULT_BRIDGE_SOFT_TIMEOUT_MS,
+  globalMcpVerifyMs = DEFAULT_GLOBAL_MCP_VERIFY_MS,
   now = Date.now,
 }) {
   const agent = session.agent;
@@ -323,6 +634,7 @@ export function installAgyMain({
   const policy = acquireCliMainPolicy(session, { trace });
   let client = null;
   let bridge = null;
+  let globalMcpFallback = false;
   let disposed = false;
   let active = false;
   let agySessionHasContext = false;
@@ -364,6 +676,7 @@ export function installAgyMain({
 
   function clearClientState(reason) {
     const prevSid = client?.sessionId || lastPersistedSessionId;
+    void bridge?.abortTurnCalls?.();
     client?.close();
     client = null;
     agySessionHasContext = false;
@@ -391,24 +704,38 @@ export function installAgyMain({
   });
 
   async function ensureClient(executable, { priorMessages = [] } = {}) {
-    if (client?.running) return { client, resumeCandidate: null };
+    if (client?.running) return { client, resumeCandidate: null, useGlobalMcp: false, toolsListBefore: null };
     if (!bridge) {
       bridge = await bridgeFactory({ getTools });
     }
+    const configuredMcp = globalMcpFallback
+      ? null
+      : readConfiguredAdeMcp({
+          ...(agyMcpConfigFile !== undefined ? { configFile: agyMcpConfigFile } : {}),
+          ...(adeMcpScriptPath !== undefined ? { scriptPath: adeMcpScriptPath } : {}),
+        });
+    const useGlobalMcp = !!(configuredMcp && bridge.envVars);
+    bridge.setSoftTimeoutMs?.(useGlobalMcp ? configuredMcp.softTimeoutMs : softTimeoutMs);
     const systemPromptAppend = getSystemPromptAppend() || '';
     currentPromptHash = promptHashOf(systemPromptAppend);
     const resumeCandidate = suppressPersistedResume
       ? null
       : findResumableAgySession(session, { cwd, promptHash: currentPromptHash, priorMessages });
     const toolsListBefore = typeof bridge?.toolsListCount === 'number' ? bridge.toolsListCount : null;
+    const verifyToolsConnected = toolsListBefore === null
+      ? null
+      : () => (useGlobalMcp && typeof bridge?.waitForToolsList === 'function'
+          ? bridge.waitForToolsList(toolsListBefore, globalMcpVerifyMs)
+          : bridge.toolsListCount > toolsListBefore);
     client = clientFactory({
       exe: executable,
       cwd,
-      mcpServers: [bridge.mcpServerSpec],
+      mcpServers: useGlobalMcp ? [] : [bridge.mcpServerSpec],
+      ...(useGlobalMcp ? { extraEnv: bridge.envVars } : {}),
       systemPromptAppend,
       ...(resumeCandidate ? {
         resumeSessionId: resumeCandidate.sessionId,
-        verifyResume: toolsListBefore === null ? null : () => bridge.toolsListCount > toolsListBefore,
+        verifyResume: verifyToolsConnected,
       } : {}),
       onGuardBlock: info => {
         trace('agy_main.guard_block', info, 'warn');
@@ -424,7 +751,8 @@ export function installAgyMain({
     lastKnownContextTokens = 0;
     lastKnownContextWindow = 0;
     lastSyncedMessage = null;
-    return { client, resumeCandidate };
+    trace('agy_main.mcp_mode', { mode: useGlobalMcp ? 'global_config' : 'acp_session', softTimeoutMs: useGlobalMcp ? configuredMcp.softTimeoutMs : softTimeoutMs });
+    return { client, resumeCandidate, useGlobalMcp, toolsListBefore };
   }
 
   let currentUpdateHandler = null;
@@ -620,6 +948,9 @@ export function installAgyMain({
         await agent.processEvents({ type: 'message_end', message: msg });
       }
 
+      const onTurnAbort = () => { void bridge?.abortTurnCalls?.(); };
+      signal.addEventListener('abort', onTurnAbort, { once: true });
+
       try {
         const hadLiveClient = !!client?.running;
         const syncedIndex = hadLiveClient && lastSyncedMessage ? priorMessages.lastIndexOf(lastSyncedMessage) : -1;
@@ -627,9 +958,25 @@ export function installAgyMain({
         if (hadLiveClient && !agySessionHasContext && syncedIndex < 0) {
           clearClientState('context_diverged');
         }
-        const { client: acp, resumeCandidate } = await ensureClient(check.executable, { priorMessages });
-        if (resumeCandidate && typeof acp.ensureSession === 'function') {
+        let { client: acp, resumeCandidate, useGlobalMcp, toolsListBefore } = await ensureClient(check.executable, { priorMessages });
+        if ((resumeCandidate || useGlobalMcp) && typeof acp.ensureSession === 'function') {
           await acp.ensureSession({ model: check.modelId, thinkingLevel: check.thinkingLevel, mode: 'default' });
+        }
+        // 전역 mcp_config.json 경로로 열었는데 AGY가 실제로 브리지에 붙지 않았으면 즉시 ACP mcpServers + 분할 대기 모드로 전환한다.
+        if (useGlobalMcp && toolsListBefore !== null) {
+          const connected = typeof bridge?.waitForToolsList === 'function'
+            ? await bridge.waitForToolsList(toolsListBefore, globalMcpVerifyMs)
+            : bridge.toolsListCount > toolsListBefore;
+          if (!connected) {
+            trace('agy_main.global_mcp_fallback', { reason: 'tools_list_not_received' }, 'warn');
+            await acp.close?.();
+            client = null;
+            globalMcpFallback = true;
+            ({ client: acp, resumeCandidate } = await ensureClient(check.executable, { priorMessages }));
+            if (resumeCandidate && typeof acp.ensureSession === 'function') {
+              await acp.ensureSession({ model: check.modelId, thinkingLevel: check.thinkingLevel, mode: 'default' });
+            }
+          }
         }
         const resumedNow = !!(resumeCandidate && acp.resumed);
         if (resumedNow) {
@@ -659,7 +1006,7 @@ export function installAgyMain({
 
         onStatus(agyMainStatusText({ runtimeDir, model: check.modelId, thinkingLevel: check.thinkingLevel, reserveRatio, now: now() }));
         let promptResult;
-        for (let blocks = promptBlocks, continuations = 0; ; continuations++) {
+        for (let blocks = promptBlocks, guardContinuations = 0, detachedContinuations = 0; ; ) {
           promptResult = await acp.prompt({
             promptBlocks: blocks,
             model: check.modelId,
@@ -669,14 +1016,33 @@ export function installAgyMain({
           await queue;
           agySessionHasContext = true;
           usage = addAcpUsage(usage, promptResult?.usage);
-          if (!unansweredBlocks.length || promptResult?.stopReason !== 'end_turn' || signal.aborted) break;
-          if (continuations >= MAX_GUARD_CONTINUATIONS) {
+          if (promptResult?.stopReason !== 'end_turn' || signal.aborted) break;
+          if (unansweredBlocks.length) {
+            if (guardContinuations < MAX_GUARD_CONTINUATIONS) {
+              guardContinuations++;
+              const refused = unansweredBlocks.splice(0);
+              trace('agy_main.guard_continue', { round: guardContinuations, rules: refused.map(block => block.verdict?.rule) });
+              blocks = [{ type: 'text', text: guardContinuationPrompt(refused) }];
+              continue;
+            }
             trace('agy_main.guard_continue_limit', { limit: MAX_GUARD_CONTINUATIONS }, 'warn');
-            break;
           }
-          const refused = unansweredBlocks.splice(0);
-          trace('agy_main.guard_continue', { round: continuations + 1, rules: refused.map(block => block.verdict?.rule) });
-          blocks = [{ type: 'text', text: guardContinuationPrompt(refused) }];
+          const pendingDetached = bridge?.pendingDetached?.() ?? [];
+          if (pendingDetached.length) {
+            if (detachedContinuations >= MAX_DETACHED_CONTINUATIONS) {
+              trace('agy_main.detached_continue_limit', { limit: MAX_DETACHED_CONTINUATIONS }, 'warn');
+              break;
+            }
+            detachedContinuations++;
+            trace('agy_main.detached_await', { round: detachedContinuations, tools: pendingDetached.map(e => e.toolName) });
+            onStatus('AGY 구독 · 위임 워커 완료 대기 중 · Esc로 중단');
+            const completed = await bridge.awaitDetached(signal);
+            onStatus(agyMainStatusText({ runtimeDir, model: check.modelId, thinkingLevel: check.thinkingLevel, reserveRatio, now: now() }));
+            if (!completed.length || signal.aborted) break;
+            blocks = [{ type: 'text', text: detachedContinuationPrompt(completed) }];
+            continue;
+          }
+          break;
         }
 
         // 끝나지 않은 도구 호출이 남아 있으면 닫는다.
@@ -694,6 +1060,8 @@ export function installAgyMain({
           }
         }
 
+        // 턴 종료 전에 남은 분리 호출이 있으면 정착까지 기다려 triad.collecting·closeReason 상태를 맞춘다.
+        await bridge?.abortTurnCalls?.();
         const effectiveContextTokens = contextTokens || lastKnownContextTokens;
         await endTurn({
           stopReason: promptResult?.stopReason === 'cancelled' || signal.aborted ? 'aborted' : 'stop',
@@ -713,6 +1081,7 @@ export function installAgyMain({
         } catch {}
       } catch (error) {
         await queue;
+        await bridge?.abortTurnCalls?.();
         const effectiveContextTokens = contextTokens || lastKnownContextTokens;
         if (signal.aborted || error?.name === 'AbortError') {
           await endTurn({ stopReason: 'aborted', rawAcpUsage: usage, effectiveContextTokens: usage || contextTokens ? effectiveContextTokens : 0 });
@@ -737,6 +1106,7 @@ export function installAgyMain({
         // 이미 일부 출력이 나간 뒤 끊긴 경우에만 오류로 마무리한다.
         await endTurn({ stopReason: 'error', errorMessage: error.message, rawAcpUsage: usage, effectiveContextTokens: usage || contextTokens ? effectiveContextTokens : 0 });
       } finally {
+        signal.removeEventListener('abort', onTurnAbort);
         currentUpdateHandler = null;
         currentGuardBlockHandler = null;
         active = false;

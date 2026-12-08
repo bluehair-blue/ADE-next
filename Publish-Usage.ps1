@@ -20,6 +20,7 @@ $windows=@(foreach($window in $value.windows) {
 if ($value.status -eq 'ok' -and -not $windows.Count) { throw 'Missing verified reading' }
 if ($value.source -isnot [string] -or $value.source -cnotmatch '\A[a-z0-9_-]{1,64}\z') { throw 'Invalid source' }
 if ($value.provider -eq 'claude' -and $value.source -ne 'claude_cli_usage') { throw 'Claude limits require official CLI source' }
+if ($value.provider -eq 'agy' -and $value.source -ne 'agy_cli_usage') { throw 'AGY limits require official CLI source' }
 if ([string]::IsNullOrWhiteSpace($value.detail) -or $value.detail.Length -gt 300) { throw 'Invalid detail' }
 $result=[ordered]@{schemaVersion=1;provider=$value.provider;kind=$kind;status=$value.status;observedAt=$observed.ToString('o');windows=$windows;detail=[string]$value.detail;source=$value.source;checkedAt=[DateTimeOffset]::Now.ToString('o')}
 $null=New-Item -ItemType Directory -Path $DataDirectory -Force

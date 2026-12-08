@@ -100,9 +100,9 @@ function fakeAgy({answer,exitDelayMs=20}){
  const state={spawned:0,kills:0,exited:false,sent:[]};
  const exit=child=>{state.kills++;setTimeout(()=>{state.exited=true;child.stdout.end();child.emit('close',null);},exitDelayMs);};
  let agy;
- const spawnImpl=exe=>{
+ const spawnImpl=(exe,args,options)=>{
   if(exe==='taskkill.exe'){exit(agy);return new EventEmitter();}
-  state.spawned++;
+  state.spawned++;state.env=options?.env;
   const child=agy=Object.assign(new EventEmitter(),{pid:4242,stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough(),kill(){exit(child);}});
   const reply=(id,result)=>child.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\n');
   let buffer='';child.stdin.setEncoding('utf8');
@@ -129,6 +129,15 @@ test('through the real ACP client, a turn sets the level, answers, and returns o
  assert.deepEqual([result.status,result.text,result.usage.total_tokens],['ok','실제 배선의 답',2]);
  assert.deepEqual(fake.state.sent,['initialize','session/new','session/set_config_option','session/prompt']);
  assert.deepEqual([fake.state.spawned,fake.state.kills,fake.state.exited],[1,1,true],'the folder is free when the run returns');
+});
+
+test('the AGY process carries the ADE mark for global AGY hooks and still gets no other provider keys',async()=>{
+ const fake=fakeAgy({answer:(msg,reply)=>{
+  if(opening(msg,reply))return;
+  if(msg.method==='session/prompt')reply(msg.id,{stopReason:'end_turn'});
+ }});
+ await turn(fake,{env:{PATH:'bin',GOOGLE_APPLICATION_CREDENTIALS:'key.json',ANTHROPIC_API_KEY:'x'}});
+ assert.deepEqual(fake.state.env,{PATH:'bin',ADE_AGY_ACP:'1'});
 });
 
 test('cancelling while AGY is still opening the session stops at once and waits for the process to exit',async()=>{

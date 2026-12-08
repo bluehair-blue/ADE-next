@@ -5,7 +5,7 @@ import { longOperationFetch as fetch } from './long-operation-http.mjs';
 
 const url = process.env.ADE_MCP_TOOL_URL;
 const token = process.env.ADE_MCP_TOOL_TOKEN;
-if (!url || !token) throw Error('Missing ADE MCP tool bridge configuration');
+const activeBridge = Boolean(url && token);
 
 async function call(method, params, signal, id) {
   const response = await fetch(url, {
@@ -29,7 +29,7 @@ lines.on('line', async line => {
   try {
     r = JSON.parse(line);
     if (r.method === 'notifications/cancelled') {
-      try { await call(r.method, r.params, AbortSignal.timeout(5000)); } catch {}
+      try { if (activeBridge) await call(r.method, r.params, AbortSignal.timeout(5000)); } catch {}
       finally { active.get(r.params?.requestId)?.abort(); }
       return;
     }
@@ -46,7 +46,13 @@ lines.on('line', async line => {
       };
     } else if (r.method === 'ping') {
       result = {};
-    } else if (r.method === 'tools/list' || r.method === 'tools/call') {
+    } else if (r.method === 'tools/list') {
+      result = activeBridge ? await call(r.method, r.params, controller.signal, r.id) : { tools: [] };
+    } else if (r.method === 'tools/call') {
+      if (!activeBridge) {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: r.id, error: { code: -32602, message: 'ADE MCP tool bridge is not active in this session' } }) + '\n');
+        return;
+      }
       result = await call(r.method, r.params, controller.signal, r.id);
     } else {
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: r.id, error: { code: -32601, message: 'Method not found' } }) + '\n');

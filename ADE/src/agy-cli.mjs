@@ -29,7 +29,7 @@ export function agyExecutable({env=process.env,configured}={}){
 // AGY는 구독 로그인이 없으면 Google 기본 자격(서비스 계정)으로 넘어가 Vertex 요금으로 돈다(2026-11-24·26 로그의 "authenticated via adc").
 // ADE의 .env가 실은 그 자격과 다른 공급자의 키를 빼고 띄워, 로그인이 풀렸을 때는 실패해서 다음 연결로 넘어가게 한다.
 // gcloud가 사용자 폴더에 둔 기본 자격 파일은 이것으로 막지 못한다(doctor가 알린다).
-const WITHHELD=/^(?:GOOGLE_|GCLOUD_|CLOUDSDK_|GEMINI_API_KEY$|ANTHROPIC_|OPENAI_)/i;
+const WITHHELD=/^(?:GOOGLE_|GCLOUD_|CLOUDSDK_|GEMINI_API_KEY$|ANTHROPIC_|OPENAI_|ADE_MCP_TOOL_)/i;
 export const agyEnvironment=(base=process.env)=>Object.fromEntries(Object.entries(base).filter(([name])=>!WITHHELD.test(name)));
 
 // 한도 소진은 "transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429)" 꼴이다(2026-11-26 구독 로그인 세션의 로그).
@@ -138,7 +138,7 @@ export function parseAgyUsage(stdout){
 }
 export function probeAgyUsage({exe,env=process.env,timeoutMs=60_000,spawnImpl=spawn}){
  return new Promise(resolve=>{
-  if(!exe)return resolve({ok:false,message:'AGY 실행 파일이 없습니다.'});
+  if(!exe)return resolve({ok:false,reason:'missing',message:'AGY 실행 파일이 없습니다.'});
   let child,stdout='',stderr='',done=false,timer;
   const finish=value=>{if(done)return;done=true;clearTimeout(timer);resolve(value);};
   const stop=()=>{
@@ -146,15 +146,20 @@ export function probeAgyUsage({exe,env=process.env,timeoutMs=60_000,spawnImpl=sp
    try{spawnImpl('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'}).on?.('error',()=>child.kill());}catch{child.kill();}
   };
   try{child=spawnImpl(exe,['-p','/usage','--output-format','json'],{env:agyEnvironment(env),windowsHide:true});}
-  catch(error){return finish({ok:false,message:error.message});}
-  timer=setTimeout(()=>{stop();finish({ok:false,message:'AGY /usage 조회 시간 초과'});},timeoutMs);
+  catch(error){return finish({ok:false,reason:error?.code==='ENOENT'?'missing':'failed',message:error.message});}
+  timer=setTimeout(()=>{stop();finish({ok:false,reason:'timeout',message:'AGY /usage 조회 시간 초과'});},timeoutMs);
   child.stdout?.setEncoding('utf8');child.stderr?.setEncoding('utf8');
   child.stdout?.on('data',chunk=>{stdout+=chunk;});child.stderr?.on('data',chunk=>{stderr+=chunk;});
-  child.on('error',error=>finish({ok:false,message:error.message}));
+  child.on('error',error=>finish({ok:false,reason:error?.code==='ENOENT'?'missing':'failed',message:error.message}));
   child.on('close',code=>{
    const usage=parseAgyUsage(stdout);
    if(usage)return finish({ok:true,usage});
-   finish({ok:false,message:String(stderr.trim()||`AGY /usage 파싱 실패(종료 코드 ${code})`).slice(0,500)});
+   let jsonError='';
+   try{const parsed=JSON.parse(String(stdout??''));const raw=parsed?.error||parsed?.result?.error;if(typeof raw==='string')jsonError=raw.trim();}catch{}
+   const stderrText=stderr.trim();
+   const rawMessage=String(jsonError||stderrText||`AGY /usage 파싱 실패(종료 코드 ${code})`);
+   const reason=(LOGGED_OUT.test(jsonError)||LOGGED_OUT.test(stderrText))?'logged_out':'failed';
+   finish({ok:false,reason,message:rawMessage.slice(0,500)});
   });
   child.stdin?.end?.();
  });

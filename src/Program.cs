@@ -27,6 +27,8 @@ static class Program
         if (args.Contains("--test-ade-launcher")) { LauncherProcessTest.Run(root).GetAwaiter().GetResult(); return; }
         if (args.Contains("--test-monitor-target")) { MonitorTarget.SelfTest(root); return; }
         if (args.Contains("--test-design")) { WidgetDesignTest.Run(root); return; }
+        if (args.Contains("--test-taskbar")) { TaskbarUsageTest.Run(root); return; }
+        if (args.Contains("--probe-taskbar")) { ProbeTaskbar(root); return; }
         if (args.Contains("--print-settings")) { PrintSettings(root); return; }
         var dataIndex=Array.IndexOf(args,"--data-directory");
         var dataDirectory=dataIndex>=0 && dataIndex+1<args.Length ? Path.GetFullPath(args[dataIndex+1]) : null;
@@ -149,8 +151,28 @@ static class Program
     static void PrintSettings(string root)
     {
         var settings=WidgetSettings.Read(root);var ade=AdeIntegration.Read(root,settings);
-        Console.WriteLine(JsonSerializer.Serialize(new{settings.SettingsDir,settings.RuntimeDir,settings.Port,settings.Font,fontFamily=settings.FontFamily(),settings.Monitor,settings.TodoSource,usage=settings.UsageRows,screens=WidgetScreen.Current(),
+        Console.WriteLine(JsonSerializer.Serialize(new{settings.SettingsDir,settings.RuntimeDir,settings.Port,settings.Font,fontFamily=settings.FontFamily(),settings.Monitor,settings.TodoSource,usage=settings.UsageRows,taskbar=settings.TaskbarConfig,screens=WidgetScreen.Current(),
             ade=ade is null?null:new{ade.AppRoot,ade.Launcher,ade.MonitorUrl,ade.RuntimeDir,source=File.Exists(Path.Combine(root,"data","ade-integration.json"))?"data/ade-integration.json":"settings"}},Json));
+    }
+    static void ProbeTaskbar(string root)
+    {
+        var settings = WidgetSettings.Read(root);
+        var screen = WidgetScreen.Pick(settings.Monitor);
+        var snapshot = TaskbarHost.Probe(screen, appBarFullscreen: false, selfPid: Environment.ProcessId, thirdPartyTracker: null, isFirstProbe: true);
+        var filtered = TaskbarLayout.FilterReliableObstacles(snapshot.Obstacles, snapshot.TaskbarRect);
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            screen = screen.DeviceName,
+            scale = screen.Scale,
+            monitorBounds = snapshot.MonitorBounds,
+            taskbarHwnd = snapshot.TaskbarHwnd.ToInt64(),
+            taskbarRect = snapshot.TaskbarRect,
+            taskbarVisible = snapshot.TaskbarVisible,
+            fullscreenActive = snapshot.FullscreenActive,
+            explorerLayoutReliable = snapshot.ExplorerLayoutReliable,
+            rawObstacleCount = snapshot.Obstacles.Count,
+            obstacles = filtered
+        }, Json));
     }
     internal static string ReadShared(string path)
     {using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);using var reader=new StreamReader(stream);return reader.ReadToEnd();}
@@ -176,6 +198,9 @@ sealed partial class Widget : Form
     // 할 일 파일(없으면 할 일 영역을 그리지 않는다)과 보일 사용량 줄. 둘 다 설정에서 온다.
     readonly string? todoPath;
     readonly IReadOnlyList<UsageRow> usageRows;
+    readonly TaskbarSettings taskbarSettings;
+    TaskbarUsageBar? taskbarBar;
+    ToolStripItem? taskbarMenu;
     readonly int previewFullHeight;
     // 할 일 영역이 없을 때의 논리 높이. 할 일이 있으면 null이고 작업 영역 전체 높이를 쓴다.
     int? fitHeight;
@@ -216,6 +241,7 @@ sealed partial class Widget : Form
         // --data-directory를 주면(렌더와 검사) 그 폴더의 priorities.json이 설정의 출처보다 먼저다.
         todoPath=settingsOverride is null&&dataDirectory is not null?Path.Combine(data,"priorities.json"):settings?.TodoSource;
         usageRows=settings?.UsageRows??[];
+        taskbarSettings=settings?.TaskbarConfig??new();
         var screen=preview?WidgetScreen.Pick(null):WidgetScreen.Pick(monitorChoice);
         ApplyScale(preview?previewScale:screen.Scale);
         palette=JsonSerializer.Deserialize<Dictionary<string,string>>(File.ReadAllText(Path.Combine(root,"theme.json"))) ?? throw new InvalidDataException("Missing theme");
@@ -244,12 +270,14 @@ sealed partial class Widget : Form
             var item=Visible&&ClientRectangle.Contains(point)?clickable.FirstOrDefault(t=>t.Rect.Contains(point)).Item:null;
             projectMenu.Tag=item;projectMenu.Visible=item?.ProjectPath is not null;
             pauseMenu.Visible=todoPath is not null;
+            if(taskbarMenu is not null)taskbarMenu.Visible=taskbarBar is not null;
         };
         menu.Items.Add("관제 열기", null, (_, _) => OpenMonitor());
         recentMenu.Enabled=false;menu.Items.Add(recentMenu);
         menu.Items.Add("작업 시작", null, (_, _) => OpenMonitor("pi"));
         pauseMenu=menu.Items.Add("할 일 갱신 일시정지 / 재개", null, (_, _) => TogglePause());
         menu.Items.Add("위젯 보이기 / 숨기기", null, (_, _) => { if (Visible) Hide(); else Show(); });
+        taskbarMenu=menu.Items.Add("작업 표시줄 위젯 보이기 / 숨기기", null, (_, _) => taskbarBar?.ToggleUserVisible());
         menu.Items.Add("폴더 열기", null, (_, _) => Process.Start(new ProcessStartInfo(root) { UseShellExecute = true }));
         menu.Items.Add("위젯 종료", null, (_, _) => Close());
         ContextMenuStrip = menu;
@@ -278,6 +306,14 @@ sealed partial class Widget : Form
         InitializeDesign();
         InitializeMonitor();
         FitToContent();
+        if (!preview && usageRows.Count > 0 && taskbarSettings.Enabled)
+        {
+            taskbarBar = new TaskbarUsageBar(
+                root, data, usageRows, usage, usageReadErrors, taskbarSettings, monitorChoice,
+                palette, fontFamily, menu, UsageTooltip,
+                () => { LoadUsage(); FitToContent(); Invalidate(); },
+                () => { if (!IsDisposed && IsHandleCreated) try { WriteRuntime(); } catch (IOException) { } });
+        }
     }
 
     void LoadPaused() => paused = File.Exists(Path.Combine(data, "paused"));
@@ -365,6 +401,7 @@ sealed partial class Widget : Form
             } catch { usageReadErrors.Add(provider); texts.Add(provider+":invalid"); }
         }
         usageHash=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(string.Join("\n",texts))));
+        taskbarBar?.UpdateUsage(usage, usageReadErrors);
     }
     string UsageTooltip(string provider)
     {
@@ -460,7 +497,7 @@ sealed partial class Widget : Form
     void QueuePlacement()
     {
         if (IsDisposed || !IsHandleCreated) return;
-        try { BeginInvoke(EnsurePlacement); } catch (InvalidOperationException) { }
+        try { BeginInvoke(() => { EnsurePlacement(); taskbarBar?.TriggerProbe(resetCache: true); }); } catch (InvalidOperationException) { }
     }
     // Runs on display events and on every timer tick, so a missed event or a shell-side shift self-corrects within 2 seconds.
     void EnsurePlacement()
@@ -516,6 +553,7 @@ sealed partial class Widget : Form
     {
         Native.GetWindowRect(Handle,out var screenBounds);
         var screen=WidgetScreen.Pick(monitorChoice);var area=screen.WorkArea;
+        var tb=taskbarBar?.CurrentStatus();
         File.WriteAllText(Path.Combine(data, "runtime.json"), JsonSerializer.Serialize(new {
             pid=Environment.ProcessId,
             window=Handle.ToInt64(),
@@ -530,7 +568,18 @@ sealed partial class Widget : Form
             screenBounds=new{left=screenBounds.Left,top=screenBounds.Top,right=screenBounds.Right,bottom=screenBounds.Bottom},
             workArea=new{left=area.Left,top=area.Top,right=area.Right,bottom=area.Bottom},
             screen=screen.DeviceName, scale,
-            placementRevision
+            placementRevision,
+            taskbar=tb is null?null:new{
+                enabled=tb.Enabled,
+                visible=tb.Visible,
+                mode=tb.Mode,
+                visibleProviderCount=tb.VisibleProviderCount,
+                hiddenReason=tb.HiddenReason,
+                bounds=new{left=tb.Bounds.Left,top=tb.Bounds.Top,right=tb.Bounds.Right,bottom=tb.Bounds.Bottom},
+                taskbarBounds=new{left=tb.TaskbarBounds.Left,top=tb.TaskbarBounds.Top,right=tb.TaskbarBounds.Right,bottom=tb.TaskbarBounds.Bottom},
+                obstacleCount=tb.ObstacleCount,
+                obstacles=tb.Obstacles.Select(o=>new{source=o.Source,className=o.ClassName,left=o.Left,right=o.Right}).ToArray()
+            }
         }, Program.Json));
     }
     protected override void Dispose(bool disposing)
@@ -539,6 +588,7 @@ sealed partial class Widget : Form
             if (displayChanged is not null) Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= displayChanged;
             if (preferenceChanged is not null) Microsoft.Win32.SystemEvents.UserPreferenceChanged -= preferenceChanged;
             if (sessionChanged is not null) Microsoft.Win32.SystemEvents.SessionSwitch -= sessionChanged;
+            taskbarBar?.Dispose();
             timer.Dispose(); refreshTimer.Dispose(); dataWatcher?.Dispose(); todoWatcher?.Dispose(); tray.Dispose(); tip.Dispose(); foreach (var font in new[]{small,normal,bold,heading,titleFont,captionFont,measureSmall,measureNormal,measureBold,measureHeading,measureTitle,measureCaption}) font.Dispose(); }
         base.Dispose(disposing);
     }

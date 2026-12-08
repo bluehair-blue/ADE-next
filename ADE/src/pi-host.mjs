@@ -121,7 +121,7 @@ export async function createPiHost({monitor,runtimeDir,skillsDir:skillsDirOption
    reserveRatio:agyMainOptions?.reserveRatio??routingConfig.quotaReserveRatio,
    getTools:()=>currentTools,
    // AGY는 ~/.gemini/GEMINI.md를 스스로 읽으므로 개인 지침은 빼고 프로젝트·조율·ADE MCP 안내만 덧붙인다.
-   getSystemPromptAppend:()=>buildPrompt({libraryRoot:monitor.libraryRoot,project,worker,peers,snapshot,folderPolicyFile:'',imageGuide:false,triad:{enabled:false}})+'\n\nADE coordination and project tools (delegate_tasks, consult_models, conclude_consultation, team_status, set_task_attention, send_message, preview, image_info, image_region, recall_session) are exposed via the connected "ade" MCP server.',
+   getSystemPromptAppend:()=>buildPrompt({libraryRoot:monitor.libraryRoot,project,worker,peers,snapshot,folderPolicyFile:'',imageGuide:false,triad:{enabled:false}})+'\n\nADE coordination and project tools (delegate_tasks, wait_for_ade_task, consult_models, conclude_consultation, team_status, set_task_attention, send_message, preview, image_info, image_region, recall_session) are exposed via the connected "ade" MCP server.',
    getTurnPreface:()=>triadCapable&&conductor.active?`Consultation mode is ON for this instruction (max ${MAX_ROUNDS} rounds). Define the agenda and call the ADE MCP tool consult_models before giving your final answer, then record your decision with conclude_consultation.`:'',
    onStatus:text=>{status.progress('route',text);if(text?.startsWith('AGY 구독'))status.progress('vertex',undefined);},
    onGuardBlock:({verdict})=>{if(verdict?.message)ui?.notify(verdict.message,'warning');},

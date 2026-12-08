@@ -414,7 +414,7 @@ test('createAdeToolBridge exposes non-native ADE tools over localhost HTTP and e
     const token = bridge.mcpServerSpec.env.find(e => e.name === 'ADE_MCP_TOOL_TOKEN').value;
     const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
     const listed = await (await fetch(url, { method: 'POST', headers, body: JSON.stringify({ method: 'tools/list' }) })).json();
-    assert.deepEqual(listed.tools.map(t => t.name), ['delegate_tasks']);
+    assert.deepEqual(listed.tools.map(t => t.name), ['delegate_tasks', 'wait_for_ade_task']);
     const called = await (await fetch(url, { method: 'POST', headers, body: JSON.stringify({ id: '1', method: 'tools/call', params: { name: 'delegate_tasks', arguments: { task: 'x' } } }) })).json();
     assert.equal(called.content[0].text, 'DONE:x');
   } finally {
