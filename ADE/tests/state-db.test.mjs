@@ -136,7 +136,7 @@ test('threads list instructions in place, gather their helpers and open by run, 
  app.store.state.artifacts.push({id:'art',projectId,runId:'h1r',workerId:'h1',path:'보고서.md',name:'보고서.md',kind:'text',version:1});app.store.save();
  const read=async query=>(await fetch(app.url+'/api/threads'+query)).json();
  const all=await read('');assert.deepEqual(all.threads.map(item=>item.id),['run:main:r2','run:main:r1',alone&&conversationKey(alone)].sort((a,b)=>all.threads.findIndex(x=>x.id===a)-all.threads.findIndex(x=>x.id===b)));
- assert.deepEqual(all.counts,{all:3,running:1,failed:1});
+ assert.deepEqual(all.counts,{all:3,running:1,failed:1,uncopied:0});
  const lead=all.threads[0];assert.equal(lead.id,'run:main:r2');assert.deepEqual([lead.opinions,lead.tasks,lead.artifacts,lead.hasFailure],[1,1,1,true]);assert.deepEqual(lead.children.map(child=>child.id).sort(),['task:t1','task:t2']);
  assert.equal(all.threads.find(item=>item.id===conversationKey(alone)).kind,'conversation');
  assert.deepEqual((await read('?status=failed')).threads.map(item=>item.id),['run:main:r2']);assert.deepEqual((await read('?q=보고서')).threads.map(item=>item.id),['run:main:r2']);

@@ -11,8 +11,8 @@ export const LEGACY_BACKUP=path.join('backups','pre-sqlite-unify');
 const LEGACY_FILES=['state.json','history.sqlite','history.sqlite-wal','history.sqlite-shm','history.sqlite-journal','events.jsonl','sessions.json','session-seen.json'];
 const activeSql="status IN ('queued','starting','running','intervening','cancelling')";
 const liveRunSql="status IN ('running','waiting')";
-const runColumns="id,kind,conversation_id,json_extract(body_json,'$.parentConversationId') AS parent_conversation_id,json_extract(body_json,'$.waitUntil') AS wait_until,project_id,worker_id,run_id,task_id,parent_id,purpose,status,provider,model,thinking_level,last_response,error,started_at,ended_at,updated_at";
-const quietRunEventsSql="'output','session','worker_status','worker_launch_settled','stale_worker_event'";
+const runColumns="id,kind,conversation_id,json_extract(body_json,'$.parentConversationId') AS parent_conversation_id,json_extract(body_json,'$.waitUntil') AS wait_until,json_extract(body_json,'$.commandKeys') AS command_keys_json,project_id,worker_id,run_id,task_id,parent_id,purpose,status,provider,model,thinking_level,last_response,error,started_at,ended_at,updated_at";
+const quietRunEventsSql="'output','session','worker_status','worker_launch_settled','stale_worker_event','copy_mark'";
 const conversationColumns='id,store,owner,project_id,native_session_id,transcript_path,provider,cwd,title,size,mtime,started_at,updated_at';
 
 const SCHEMA=`
@@ -36,6 +36,7 @@ const SCHEMA=`
  CREATE INDEX IF NOT EXISTS events_project ON events(project_id,seq);
  CREATE INDEX IF NOT EXISTS events_run ON events(run_id,seq);
  CREATE TABLE IF NOT EXISTS read_marks(entity_id TEXT PRIMARY KEY,opened_at REAL);
+ CREATE TABLE IF NOT EXISTS copy_marks(run_id TEXT NOT NULL,block_key TEXT NOT NULL,copied_at REAL,PRIMARY KEY(run_id,block_key));
  CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY,project_id TEXT,run_id TEXT,worker_id TEXT,name TEXT,path TEXT,kind TEXT,mime TEXT,version REAL,updated_at TEXT,body_json TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS artifacts_run ON artifacts(run_id);
  CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value_json TEXT NOT NULL);
@@ -434,4 +435,26 @@ export class StateDb{
   return new Map(this.sql('SELECT entity_id,opened_at FROM read_marks').all().map(row=>[row.entity_id,row.opened_at||0]));
  }
  markRead(ids,at=Date.now()){this.transaction(()=>{const mark=this.sql('INSERT INTO read_marks(entity_id,opened_at) VALUES(?,?) ON CONFLICT(entity_id) DO UPDATE SET opened_at=excluded.opened_at');for(const id of ids)mark.run(id,at);});return at;}
+ copyMarks(runIds){
+  const map=new Map();
+  let rows;
+  if(Array.isArray(runIds)){
+   if(!runIds.length)return map;
+   const marks=runIds.map(()=>'?').join(',');
+   rows=this.db.prepare(`SELECT run_id,block_key FROM copy_marks WHERE run_id IN (${marks}) ORDER BY copied_at ASC,block_key ASC`).all(...runIds);
+  }else{
+   rows=this.sql('SELECT run_id,block_key FROM copy_marks ORDER BY copied_at ASC,block_key ASC').all();
+  }
+  for(const row of rows){
+   if(!map.has(row.run_id))map.set(row.run_id,[]);
+   map.get(row.run_id).push(row.block_key);
+  }
+  return map;
+ }
+ copyMarkCount(runId){return this.sql('SELECT count(*) AS n FROM copy_marks WHERE run_id=?').get(runId)?.n||0;}
+ markCopied(runId,blockKey,at=Date.now()){
+  const res=this.sql('INSERT OR IGNORE INTO copy_marks(run_id,block_key,copied_at) VALUES(?,?,?)').run(runId,blockKey,at);
+  const copiedKeys=this.sql('SELECT block_key FROM copy_marks WHERE run_id=? ORDER BY copied_at ASC,block_key ASC').all(runId).map(row=>row.block_key);
+  return {copiedKeys,inserted:res.changes>0};
+ }
 }

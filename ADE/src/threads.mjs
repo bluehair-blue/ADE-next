@@ -6,6 +6,7 @@ import {createReadStream} from 'node:fs';
 import path from 'node:path';
 import {activeTaskStates,conversationKey,readConversationHeader} from './state-db.mjs';
 import {attachResumeWorkers,findSessionOccupant,sameFilePath} from './pi-resume-guard.mjs';
+import {extractCommandKeys,isValidCommandKey} from '../public/command-blocks.js';
 
 
 export const SESSION_KINDS=['instruction','opinion','task'];
@@ -82,6 +83,18 @@ export class Sessions{
  // 디렉터의 지시 세션. 워커가 보낸 값으로 모델을 채우고, 아직 없으면 만든다.
  instruction(workerId,runId,changes={}){const worker=this.worker(workerId);if(!worker||!runId)return undefined;
   return this.apply(this.runId(workerId,runId),changes,{kind:worker.role==='main'?'instruction':'task',projectId:worker.projectId,workerId,runId,provider:worker.provider??null,model:worker.model??null,thinkingLevel:worker.thinkingLevel||'medium',...(worker.surfaceId?{surfaceId:worker.surfaceId}:{}),...conversationOf(worker.sessionFile)});}
+ extractRunCommands(runId,fallbackText=''){
+  const sources=[];
+  if(runId&&typeof this.store.db?.runRecord==='function'){
+   try{
+    const record=this.store.db.runRecord(runId,{responses:true});
+    if(record.responses?.length){for(const part of record.responses)if(part?.text)sources.push(part.text);}
+    else if(record.output)sources.push(record.output);
+   }catch{}
+  }
+  if(typeof fallbackText==='string'&&fallbackText&&!sources.includes(fallbackText))sources.push(fallbackText);
+  return extractCommandKeys(sources);
+ }
 
  onEvent(event){
   if(!event||event.type==='session')return;
@@ -98,9 +111,9 @@ export class Sessions{
   if(event.type==='user_message'){const session=this.instruction(workerId,runId,{status:'running'});if(session&&session.purposeSource!=='director')this.apply(session.id,{purpose:purposeFrom(event.text??event.message),purposeSource:'instruction'});return;}
   if(event.type==='run_started')return this.instruction(workerId,runId,{status:'running',error:null,...(event.provider?{provider:event.provider}:{}),...(event.model?{model:event.model}:{})});
   // 끝날 때 오는 대화 파일이 그 지시의 대화를 확정한다(/new와 /resume으로 도중에 바뀔 수 있다).
-  if(event.type==='run_finished')return this.instruction(workerId,runId,{status:'completed',lastResponse:tail(event.text??worker.output,this.responseChars),summary:headline(event.text??worker.output),error:null,...conversationOf(event.sessionFile)});
-  if(event.type==='run_failed')return this.instruction(workerId,runId,{status:'failed',error:flat(event.error)||'실행 실패',...(event.text?{lastResponse:tail(event.text,this.responseChars)}:{}),...conversationOf(event.sessionFile)});
-  if(event.type==='cancelled')return this.instruction(workerId,runId,{status:'cancelled',...conversationOf(event.sessionFile)});
+  if(event.type==='run_finished'){const text=event.text??worker.output;return this.instruction(workerId,runId,{status:'completed',lastResponse:tail(text,this.responseChars),summary:headline(text),error:null,commandKeys:this.extractRunCommands(runId,text),...conversationOf(event.sessionFile)});}
+  if(event.type==='run_failed')return this.instruction(workerId,runId,{status:'failed',error:flat(event.error)||'실행 실패',...(event.text?{lastResponse:tail(event.text,this.responseChars)}:{}),commandKeys:this.extractRunCommands(runId,event.text??''),...conversationOf(event.sessionFile)});
+  if(event.type==='cancelled')return this.instruction(workerId,runId,{status:'cancelled',commandKeys:this.extractRunCommands(runId,event.text??''),...conversationOf(event.sessionFile)});
   // 디렉터가 정한 목적이 임시 목적을 대신한다.
   if(event.type==='purpose'&&flat(event.purpose))return this.instruction(workerId,runId,{purpose:cut(flat(event.purpose),200),purposeSource:'director'});
   if(event.type==='triad')return this.onTriad(workerId,runId,event);
@@ -149,7 +162,7 @@ const UNTITLED='제목 없는 세션';
 const PI_CHECK_INTERVAL_MS=1500;
 
 /** 저장된 대화(Pi·ADE 워커의 JSONL)와 지시 목록. 파일 경로는 등록할 때 저장소에 적고, 조회 때는 그 파일만 확인한다. */
-export function conversationLibrary(runtime,db){
+export function conversationLibrary(runtime,db,{onCopyMark}={}){
  const pending=new Set(),seenFiles=new Set(),piDirStamps=new Map(),resumeMetaCache=new Map();let walked=false,lastPiCheckAt=0;
  if(db.setting('seen_since')===null)db.setSetting('seen_since',Date.now());
  const since=()=>db.setting('seen_since');
@@ -333,17 +346,31 @@ export function conversationLibrary(runtime,db){
  }
  // 보조 워커의 대화에는 그 작업의 목적을 붙인다. 디렉터의 대화는 지시가 여럿이므로 첫 지시를 제목으로 둔다.
  const purposeOf=(item,workSessions)=>item.source==='ADE'?workSessions.filter(s=>s.conversationId===item.key&&s.kind!=='instruction'&&s.purpose).sort((a,b)=>String(b.startedAt).localeCompare(String(a.startedAt)))[0]?.purpose:undefined;
- const rowView=(row,counts,seen)=>({id:row.id,kind:row.kind,workerId:row.worker_id,runId:row.run_id,taskId:row.task_id,projectId:row.project_id,conversationId:row.conversation_id,title:row.purpose||'',status:row.status,provider:row.provider,model:row.model,thinkingLevel:row.thinking_level,error:row.error,...(row.wait_until?{waitUntil:row.wait_until}:{}),startedAt:row.started_at,endedAt:row.ended_at,updatedAt:row.updated_at,unread:!live.has(row.status)&&stamp(row.ended_at||row.updated_at)>seen(row.id),artifacts:counts.get(row.run_id)||0});
- function assembleRunThread(row,kidRows,counts,seen){
-  const kids=kidRows.map(kid=>rowView(kid,counts,seen)).sort((a,b)=>stamp(a.startedAt)-stamp(b.startedAt)),own=rowView(row,counts,seen);
-  return {...own,conversationKey:row.conversation_id,children:kids,opinions:kids.filter(kid=>kid.kind==='opinion').length,tasks:kids.filter(kid=>kid.kind!=='opinion').length,artifacts:own.artifacts+kids.reduce((sum,kid)=>sum+kid.artifacts,0),unread:own.unread||kids.some(kid=>kid.unread),hasFailure:row.status==='failed'||kids.some(kid=>kid.status==='failed')};
+ const parseCommandKeys=raw=>{
+  if(raw===null||raw===undefined)return undefined;
+  let parsed=raw;
+  if(typeof raw==='string'){try{parsed=JSON.parse(raw);}catch{return undefined;}}
+  if(!Array.isArray(parsed))return undefined;
+  return parsed.filter(isValidCommandKey);
+ };
+ const rowView=(row,counts,seen,copiedMap)=>{
+  const commandKeys=row.kind==='instruction'&&!live.has(row.status)?parseCommandKeys(row.command_keys_json):undefined;
+  const hasCommands=Array.isArray(commandKeys)&&commandKeys.length>0;
+  const rawCopied=hasCommands?(copiedMap?.get(row.id)||[]):[];
+  const copiedKeys=hasCommands?commandKeys.filter(key=>rawCopied.includes(key)):[];
+  const uncopiedCommands=hasCommands?commandKeys.length-copiedKeys.length:0;
+  return {id:row.id,kind:row.kind,workerId:row.worker_id,runId:row.run_id,taskId:row.task_id,projectId:row.project_id,conversationId:row.conversation_id,title:row.purpose||'',status:row.status,provider:row.provider,model:row.model,thinkingLevel:row.thinking_level,error:row.error,...(row.wait_until?{waitUntil:row.wait_until}:{}),startedAt:row.started_at,endedAt:row.ended_at,updatedAt:row.updated_at,unread:!live.has(row.status)&&stamp(row.ended_at||row.updated_at)>seen(row.id),artifacts:counts.get(row.run_id)||0,...(hasCommands?{commandKeys,copiedKeys,uncopiedCommands}:{})};
+ };
+ function assembleRunThread(row,kidRows,counts,seen,copiedMap,conversationTitle){
+  const kids=kidRows.map(kid=>rowView(kid,counts,seen)).sort((a,b)=>stamp(a.startedAt)-stamp(b.startedAt)),own=rowView(row,counts,seen,copiedMap);
+  return {...own,conversationKey:row.conversation_id,...(conversationTitle?{conversationTitle}:{}),children:kids,opinions:kids.filter(kid=>kid.kind==='opinion').length,tasks:kids.filter(kid=>kid.kind!=='opinion').length,artifacts:own.artifacts+kids.reduce((sum,kid)=>sum+kid.artifacts,0),unread:own.unread||kids.some(kid=>kid.unread),hasFailure:row.status==='failed'||kids.some(kid=>kid.status==='failed')};
  }
  function assembleConversationThread(item,kidRows,counts,seen){
   const kids=kidRows.map(kid=>rowView(kid,counts,seen)).sort((a,b)=>stamp(a.startedAt)-stamp(b.startedAt)),ownUnread=item.updated>seen(item.key);
   return {id:item.key,kind:'conversation',conversationKey:item.key,workerId:item.owner,projectId:item.projectId,title:item.title,status:'completed',startedAt:new Date(item.started||item.updated).toISOString(),endedAt:new Date(item.updated).toISOString(),updatedAt:new Date(item.updated).toISOString(),unread:ownUnread||kids.some(kid=>kid.unread),children:kids,opinions:kids.filter(kid=>kid.kind==='opinion').length,tasks:kids.filter(kid=>kid.kind!=='opinion').length,artifacts:kids.reduce((sum,kid)=>sum+kid.artifacts,0),hasFailure:kids.some(kid=>kid.status==='failed')};
  }
  function threadRows(projects,workers,{project}={}){
-  const rows=db.threadRows({projectId:project}),items=scan(projects,workers,{store:'pi',checkFiles:false}),counts=db.artifactCounts({projectId:project}),marks=db.readMarks(),from=since();
+  const rows=db.threadRows({projectId:project}),items=scan(projects,workers,{store:'pi',checkFiles:false}),counts=db.artifactCounts({projectId:project}),marks=db.readMarks(),copiedMap=db.copyMarks(),from=since();
   const seen=id=>Math.max(from,marks.get(id)||0),children=new Map(),convChildren=new Map(),linked=db.linkedConversationIds(),piByKey=new Map(items.map(item=>[item.key,item]));
   for(const row of rows)if(row.kind==='instruction'&&row.conversation_id)linked.add(row.conversation_id);
   const ids=new Set(rows.map(row=>row.id));
@@ -354,7 +381,8 @@ export function conversationLibrary(runtime,db){
   const threads=[];
   for(const row of rows){
    if(row.kind!=='instruction'&&((row.parent_id&&ids.has(row.parent_id))||(row.parent_conversation_id&&convChildren.has(row.parent_conversation_id))))continue;
-   const thread=assembleRunThread(row,children.get(row.id)||[],counts,seen);
+   const convTitle=row.conversation_id?piByKey.get(row.conversation_id)?.title:undefined;
+   const thread=assembleRunThread(row,children.get(row.id)||[],counts,seen,copiedMap,convTitle);
    if(!project||thread.projectId===project)threads.push(thread);
   }
   // 지시 기록이 없는 예전 Pi 대화만 대화 단위의 한 행으로 보인다(거기서 나간 옛 보조 작업이 있으면 함께 묶는다).
@@ -374,9 +402,9 @@ export function conversationLibrary(runtime,db){
   }
   if(!row){const latest=db.latestRunOf(id);if(latest)row=db.runRow(latest);}
   if(row){
-   const kids=db.childRunRows(row.id),runIds=[row,...kids].map(item=>item.run_id).filter(Boolean),counts=db.artifactCounts({runIds}),marks=db.readMarks([row.id,...kids.map(k=>k.id)]);
+   const kids=db.childRunRows(row.id),runIds=[row,...kids].map(item=>item.run_id).filter(Boolean),counts=db.artifactCounts({runIds}),marks=db.readMarks([row.id,...kids.map(k=>k.id)]),copiedMap=db.copyMarks([row.id]);
    const conv=row.conversation_id?refreshOneConversation(db.conversation(row.conversation_id),workers):undefined;
-   return {thread:assembleRunThread(row,kids,counts,key=>Math.max(from,marks.get(key)||0)),conversationRow:conv};
+   return {thread:assembleRunThread(row,kids,counts,key=>Math.max(from,marks.get(key)||0),copiedMap,conv?.title),conversationRow:conv};
   }
   const conv=refreshOneConversation(db.conversation(id),workers);
   if(conv?.store==='pi'){
@@ -402,17 +430,40 @@ export function conversationLibrary(runtime,db){
  return {
   /** 새 대화 파일의 경로를 기억해 둔다. 파일은 첫 메시지가 저장될 때 생기므로 다음 조회에서 등록한다. */
   note(file){if(conversationKey(file))pending.add(file);},
-  /** 왼쪽 목록: 지시를 시작 시각 내림차순으로. status는 running·failed, q는 지시·대화·참여자·결과물 이름에서 찾는다. */
+  /** 왼쪽 목록: 지시를 시작 시각 내림차순으로. status는 running·failed·uncopied, q는 지시·대화·참여자·결과물 이름에서 찾는다. */
   listThreads({projects,workers,project,status,q,cursor,limit=200}){
    const size=Math.min(500,Math.max(1,Math.floor(Number(limit)||200))),query=String(q||'').trim().toLocaleLowerCase();
    let scoped=threadRows(projects,workers,{project});
    if(query){const names=new Map();for(const {run_id:runId,name} of db.artifactNames({projectId:project})){if(!names.has(runId))names.set(runId,[]);names.get(runId).push(name);}
-    scoped=scoped.filter(thread=>[thread.title,...thread.children.map(child=>child.title),...[thread,...thread.children].flatMap(item=>names.get(item.runId)||[])].some(value=>String(value||'').toLocaleLowerCase().includes(query)));}
+    scoped=scoped.filter(thread=>[thread.title,thread.conversationTitle,...thread.children.map(child=>child.title),...[thread,...thread.children].flatMap(item=>names.get(item.runId)||[])].some(value=>String(value||'').toLocaleLowerCase().includes(query)));}
    const running=thread=>live.has(thread.status)||thread.children.some(child=>live.has(child.status));
-   const counts={all:scoped.length,running:scoped.filter(running).length,failed:scoped.filter(thread=>thread.hasFailure).length};
-   const filtered=status==='running'?scoped.filter(running):status==='failed'?scoped.filter(thread=>thread.hasFailure):scoped;
+   const uncopied=thread=>!running(thread)&&(Number(thread.uncopiedCommands)||0)>0;
+   const counts={all:scoped.length,running:scoped.filter(running).length,failed:scoped.filter(thread=>thread.hasFailure).length,uncopied:scoped.filter(uncopied).length};
+   const filtered=status==='running'?scoped.filter(running):status==='failed'?scoped.filter(thread=>thread.hasFailure):status==='uncopied'?scoped.filter(uncopied):scoped;
    const start=cursor?filtered.findIndex(thread=>thread.id===cursor)+1:0,page=filtered.slice(start,start+size);
-   return {threads:page,counts,nextCursor:start+size<filtered.length?page.at(-1).id:null};
+   const pageConvKeys=new Set(page.filter(thread=>thread.kind!=='conversation'&&thread.conversationKey).map(thread=>thread.conversationKey));
+   const sessions={};
+   if(pageConvKeys.size){
+    for(const thread of scoped){
+     if(thread.kind==='conversation'||!thread.conversationKey||!pageConvKeys.has(thread.conversationKey))continue;
+     let summary=sessions[thread.conversationKey];
+     if(!summary){
+      summary=sessions[thread.conversationKey]={key:thread.conversationKey,title:thread.conversationTitle||'',total:0,running:0,failed:0,uncopied:0,copied:0,latestStartedAt:thread.startedAt||null,earliestTitle:''};
+     }
+     summary.total++;
+     if(running(thread))summary.running++;
+     if(thread.hasFailure)summary.failed++;
+     if(uncopied(thread))summary.uncopied++;
+     else if(Array.isArray(thread.commandKeys)&&thread.commandKeys.length>0)summary.copied++;
+     if(stamp(thread.startedAt)>stamp(summary.latestStartedAt))summary.latestStartedAt=thread.startedAt;
+     if(thread.title)summary.earliestTitle=thread.title;
+    }
+    for(const summary of Object.values(sessions)){
+     if(!summary.title||summary.title===UNTITLED)summary.title=summary.earliestTitle||UNTITLED;
+     delete summary.earliestTitle;
+    }
+   }
+   return {threads:page,counts,sessions,nextCursor:start+size<filtered.length?page.at(-1).id:null};
   },
   /** 지시 하나의 상세. 지시 ID, 참여자 ID, 대화 키를 모두 받으며, 오른쪽 보기 4탭이 쓸 본문과 실행 기록을 함께 돌려준다. */
   async threadDetail(id,{projects,workers,getTask=taskId=>db.getTask(taskId),seq}){
@@ -444,6 +495,26 @@ export function conversationLibrary(runtime,db){
    return {requestedId:id,...(at===undefined?{}:{seq:at}),thread,conversation,participants,artifacts,...(messagesPage?{messages:messagesPage.messages,totalMessages:messagesPage.totalMessages,truncatedMessages:messagesPage.truncatedMessages,nextMessageOffset:null}:{})};
   },
   markThreadRead(id,{projects,workers}){const {thread}=resolve(id,projects,workers),ids=[thread.id,...thread.children.map(child=>child.id)];return {read:ids,at:db.markRead(ids)};},
+  markCommandCopied(id,{key,projects,workers}){
+   if(!isValidCommandKey(key))throw Object.assign(Error('유효하지 않은 명령 코드블럭 키입니다.'),{status:400});
+   const {thread}=resolve(id,projects,workers);
+   if(thread.kind==='conversation')throw Object.assign(Error('실행 기록이 없는 대화는 복사 완료를 기록할 수 없습니다.'),{status:422});
+   const runRow=db.runRow(thread.id);
+   const commandKeys=parseCommandKeys(runRow?.command_keys_json);
+   const isLive=live.has(thread.status);
+   if(!isLive){
+    if(!Array.isArray(commandKeys)||!commandKeys.includes(key))throw Object.assign(Error('이 지시의 대상 명령 코드블럭이 아닙니다.'),{status:422});
+   }else if(db.copyMarkCount(thread.id)>=200){
+    throw Object.assign(Error('실행당 복사 기록 상한에 도달했습니다.'),{status:422});
+   }
+   const {copiedKeys:rawCopied,inserted}=db.markCopied(thread.id,key);
+   const copiedKeys=Array.isArray(commandKeys)?commandKeys.filter(item=>rawCopied.includes(item)):rawCopied;
+   const uncopiedCommands=Array.isArray(commandKeys)?Math.max(0,commandKeys.length-copiedKeys.length):0;
+   const complete=Array.isArray(commandKeys)&&commandKeys.length>0&&uncopiedCommands===0;
+   const result={threadId:thread.id,runId:thread.runId??null,key,copiedKeys,commandKeys:commandKeys||[],uncopiedCommands,complete};
+   if(inserted)onCopyMark?.({projectId:thread.projectId??null,...result});
+   return result;
+  },
   // pi-resume-guard와 동일한 기준(등록된 프로젝트의 main 워커 소유 + cwd 일치)으로 Pi 대화를 찾는다.
   findPiConversation(key,{projects,workers}){
    if(typeof key!=='string'||!/^[a-f0-9]{64}$/.test(key))return null;

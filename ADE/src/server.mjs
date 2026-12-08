@@ -27,7 +27,7 @@ const REMOVED_ROUTES=[/^\/api\/triad\//,/^\/api\/team\/main$/,/^\/api\/tasks\/[^
 export async function createApp({projects=projectsConfig,runtime=runtimeDir,port=configuredPort,resolveProjectIntent,surfaceOptions={}}={}){
  const debug=createDebugLogger({runtimeDir:runtime,component:'server'});debug.write('service.starting',{projects,runtime,node:process.version,platform:process.platform,arch:process.arch,version:'0.6.0',cwd:process.cwd()});
  const crash=(error,origin)=>debug.emergency('process.uncaught_exception',{error,origin},{level:'error'}),warning=error=>debug.write('process.warning',{error},{level:'warn'});process.on('uncaughtExceptionMonitor',crash);process.on('warning',warning);
- const store=new Store(runtime,{debug}),library=new Library(projects,store),artifacts=new Artifacts({library,store});await artifacts.initialize();artifacts.restore();const workers=new Workers({store,library,artifacts,runtimeDir:runtime});await workers.refresh();const team=new Team({store,workers,library});workers.team=team;const workSessions=new Sessions({store});const sessions=conversationLibrary(runtime,store.db);const externalBridge=new ExternalBridge({workers,store,library,team,resolveConversation:(key,ctx)=>sessions.findPiConversation(key,ctx)});const intake=new Intake({runtime,library,store,externalBridge,...(resolveProjectIntent?{resolve:resolveProjectIntent}:{})});const clients=new Set();const pendingResumes=new Set();let stopService;
+ const store=new Store(runtime,{debug}),library=new Library(projects,store),artifacts=new Artifacts({library,store});await artifacts.initialize();artifacts.restore();const workers=new Workers({store,library,artifacts,runtimeDir:runtime});await workers.refresh();const team=new Team({store,workers,library});workers.team=team;const workSessions=new Sessions({store});const sessions=conversationLibrary(runtime,store.db,{onCopyMark:info=>store.event('copy_mark',info)});const externalBridge=new ExternalBridge({workers,store,library,team,resolveConversation:(key,ctx)=>sessions.findPiConversation(key,ctx)});const intake=new Intake({runtime,library,store,externalBridge,...(resolveProjectIntent?{resolve:resolveProjectIntent}:{})});const clients=new Set();const pendingResumes=new Set();let stopService;
  const surfaces=new PiSurfaces({runtime,appRoot,server:()=>`http://127.0.0.1:${server.address().port}`,...surfaceOptions});
  const noteConversation=e=>{const file=e.sessionFile||e.worker?.sessionFile;if(file)sessions.note(file);};store.on('event',noteConversation);
  const publicWorker=w=>({...w,output:(w.output||'').slice(-64000),outputChars:(w.output||'').length,outputTruncated:(w.output||'').length>64000});
@@ -56,16 +56,18 @@ export async function createApp({projects=projectsConfig,runtime=runtimeDir,port
    if(req.method==='GET'&&route==='/api/state')return json(200,state());
    // ADE는 모델에게 지시하거나 멈추게 하지 않는다. 제어 경로는 Pi 콘솔 연결(/api/external/…),
    // 첫 지시 접수(/api/intake), Pi 콘솔 열기(/api/pi/surfaces, /api/pi/resume)뿐이다.
+   // 관제 표시용 쓰기 경로는 읽음(/api/threads/:id/read)과 명령 복사 기록(/api/threads/:id/copy)만 허용한다.
    // 구버전 협의 패널의 경로(/api/triad/…)와 브라우저가 쓰던 지시·중지·도구 실행 경로는 없앴다.
    if(REMOVED_ROUTES.some(pattern=>pattern.test(route)))return json(410,{error:'이 기능은 없어졌습니다. 지시와 중지는 Pi 콘솔에서 합니다.'});
    // 지난 세션 목록: 메인 대화마다 거기서 나간 보조 작업이 달린다. 작업은 보관된 것 위에 지금 메모리에 있는 것을 덮어 쓴다.
    if(req.method==='GET'&&route==='/api/sessions')return json(200,await sessions.handle(url,library.list(),store.state.workers,workSessions.list(),{tasks:()=>{const byId=new Map(store.db.taskMetas().map(task=>[task.id,task]));for(const task of store.state.tasks)byId.set(task.id,task);return [...byId.values()];}}));
    // 왼쪽 목록과 오른쪽 보기의 통합 경로. id는 지시 ID, 참여자 ID, 대화 키를 모두 받는다.
    if(req.method==='GET'&&route==='/api/threads')return json(200,sessions.listThreads({projects:library.list(),workers:store.state.workers,project:url.searchParams.get('project')||undefined,status:url.searchParams.get('status')||undefined,q:url.searchParams.get('q')||undefined,cursor:url.searchParams.get('cursor')||undefined,limit:url.searchParams.get('limit')||undefined}));
-   const threadRoute=route.match(/^\/api\/threads\/([^/]+)(\/read)?$/);
+   const threadRoute=route.match(/^\/api\/threads\/([^/]+)(\/read|\/copy)?$/);
    if(threadRoute){const id=decodeURIComponent(threadRoute[1]);
     if(req.method==='GET'&&!threadRoute[2])return json(200,await sessions.threadDetail(id,{projects:library.list(),workers:store.state.workers,getTask:taskId=>store.task(taskId),seq:()=>store.seq}));
-    if(req.method==='POST'&&threadRoute[2])return json(200,sessions.markThreadRead(id,{projects:library.list(),workers:store.state.workers}));
+    if(req.method==='POST'&&threadRoute[2]==='/read')return json(200,sessions.markThreadRead(id,{projects:library.list(),workers:store.state.workers}));
+    if(req.method==='POST'&&threadRoute[2]==='/copy')return json(200,sessions.markCommandCopied(id,{key:body.key,projects:library.list(),workers:store.state.workers}));
    }
    if(req.method==='GET'&&route==='/api/pi/surfaces')return json(200,{surfaces:await surfaces.list()});
    if(req.method==='GET'&&route==='/api/pi/resume-catalog'){await externalBridge.checkConnections();return json(200,sessions.resumeCatalog({projects:library.list(),workers:store.state.workers}));}

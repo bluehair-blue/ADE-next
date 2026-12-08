@@ -16,7 +16,7 @@ const screenFiles = fs.readdirSync(publicDir).filter(name => /\.(js|html)$/.test
 
 test('no screen file calls removed or legacy routes, and all 10 retired frontend modules are gone', () => {
   const allowedStaticPost = new Set(['/api/projects', '/api/providers/refresh', '/api/artifact/open', '/api/debug/client', '/api/pi/resume']);
-  const allowedDynamicPost = /^\/api\/threads\/\$\{[^}]+\}\/read$/;
+  const allowedDynamicPost = /^\/api\/threads\/\$\{[^}]+\}\/(read|copy)$/;
   const removed = /\/api\/(team\/main|workers|broadcast|message|tools|triad|intake|pi\/surfaces|external|service\/stop|work-sessions|sessions)\b|\/(cancel|replace|run|capabilities)[`'"]/;
 
   for (const name of screenFiles) {

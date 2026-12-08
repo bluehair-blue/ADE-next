@@ -4,6 +4,7 @@ import TurndownService from './vendor/turndown.js';
 import {gfm} from './vendor/turndown-gfm.js';
 import {patchHTML} from './ui-interaction.js';
 import {setIcon} from './monitor-icons.js';
+import {isShellLanguage,commandBlockKey} from './command-blocks.js';
 import highlight from './vendor/highlight.js';
 import powershell from './vendor/highlight-powershell.js';
 highlight.registerLanguage('powershell',powershell);
@@ -60,9 +61,14 @@ export function markdownHTML(source,{baseURL=location.href,interactive=true}={})
    try{code.innerHTML=DOMPurify.sanitize(highlight.highlight(code.textContent,{language,ignoreIllegals:true}).value,{ALLOWED_TAGS:['span'],ALLOWED_ATTR:['class']});}catch{/* Unfinished or unsupported grammar output stays readable as code. */}
   }
   const block=document.createElement('div');block.className='markdown-code';
+  const shell=isShellLanguage(language);
+  const cmdKey=shell?commandBlockKey(code.textContent):'';
+  if(shell){block.dataset.shellCommand='1';block.dataset.commandKey=cmdKey;}
   const toolbar=document.createElement('div');toolbar.className='code-toolbar';
   const label=document.createElement('span');label.className='code-language';label.textContent=language||'텍스트';label.title=language||'언어가 지정되지 않은 코드';
-  const button=document.createElement('button');button.type='button';button.dataset.codeCopy='';setIcon(button,'copy','코드만 복사');
+  const button=document.createElement('button');button.type='button';button.dataset.codeCopy='';
+  if(shell){button.dataset.shellCommand='1';button.dataset.commandKey=cmdKey;}
+  setIcon(button,'copy',shell?'명령 코드 복사':'코드만 복사');
   toolbar.append(label);if(interactive)toolbar.append(button);pre.replaceWith(block);block.append(toolbar,pre);
  }
  for(const table of fragment.querySelectorAll('table')){const wrap=document.createElement('div');wrap.className='markdown-table';if(interactive)wrap.tabIndex=0;wrap.setAttribute('role','region');wrap.setAttribute('aria-label','표 · 좌우로 스크롤');table.replaceWith(wrap);wrap.append(table);}
@@ -78,11 +84,106 @@ export function setMarkdown(element,source,{copySource=source,baseURL=location.h
  }
  element.classList.add('markdown-body');patchHTML(element,markdownHTML(source,{baseURL,interactive}));sources.set(element,{source,copySource,baseURL,interactive});
 }
+const copyResetTimers=new WeakMap();
+const normalizeLines=value=>String(value??'').replace(/\r\n?/g,'\n');
+
+function sanitizeCopyErrorCode(error){
+ const name=String(error?.name||'');
+ return /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(name)?name:'CLIPBOARD_ERROR';
+}
+
+function copyErrorGuide(code){
+ if(code==='NotAllowedError')return '브라우저 클립보드 쓰기 권한이 거부되었거나 창에 포커스가 없습니다. 내용을 선택해 Ctrl+C로 복사하세요.';
+ if(code==='SecurityError')return '보안 컨텍스트 제한으로 클립보드에 접근할 수 없습니다. 내용을 선택해 Ctrl+C로 복사하세요.';
+ if(code==='CLIPBOARD_MISMATCH')return '클립보드에 저장된 값이 원본과 다릅니다. 내용을 선택해 Ctrl+C로 복사하세요.';
+ if(code==='CLIPBOARD_UNAVAILABLE')return '이 환경에서 클립보드 API를 사용할 수 없습니다. 내용을 선택해 Ctrl+C로 복사하세요.';
+ return '클립보드에 복사하지 못했습니다. 내용을 선택해 Ctrl+C로 복사하세요.';
+}
+
+function markCopyButtonFeedback(button,ok,code){
+ if(!button)return;
+ const prev=copyResetTimers.get(button);
+ if(prev)clearTimeout(prev);
+ if(!button.dataset.copyDefaultTitle)button.dataset.copyDefaultTitle=button.title||button.getAttribute('aria-label')||'복사';
+ button.dataset.copyState=ok?'ok':'err';
+ button.title=ok?'복사되었습니다':`복사 실패 (${code})`;
+ const timer=setTimeout(()=>{
+  delete button.dataset.copyState;
+  if(button.dataset.copyDefaultTitle)button.title=button.dataset.copyDefaultTitle;
+  copyResetTimers.delete(button);
+ },ok?1800:2600);
+ copyResetTimers.set(button,timer);
+}
+
+function fallbackExecCopy(raw){
+ const prevFocus=document.activeElement;
+ try{
+  const ta=document.createElement('textarea');
+  ta.value=raw;
+  ta.setAttribute('readonly','');
+  ta.style.position='fixed';
+  ta.style.opacity='0';
+  ta.style.pointerEvents='none';
+  document.body.append(ta);
+  ta.select();
+  const ok=typeof document.execCommand==='function'&&document.execCommand('copy');
+  ta.remove();
+  if(prevFocus&&typeof prevFocus.focus==='function'&&prevFocus.isConnected)prevFocus.focus({preventScroll:true});
+  return Boolean(ok);
+ }catch{
+  if(prevFocus&&typeof prevFocus.focus==='function'&&prevFocus.isConnected)prevFocus.focus({preventScroll:true});
+  return false;
+ }
+}
+
+/** 클립보드 쓰기 결과를 검증하고(읽기 권한이 허용된 경우 일치까지 확인) ade:copy 이벤트를 발행한다. */
+export async function copyTextVerified(text,{label='내용',okMessage='',source='text',button=null,shellCommand=false,commandKey=null}={}){
+ const raw=String(text??'');
+ let result;
+ if(navigator.clipboard&&typeof navigator.clipboard.writeText==='function'){
+  try{
+   await navigator.clipboard.writeText(raw);
+   let verified='write';
+   if(typeof navigator.clipboard.readText==='function'){
+    let canRead=false;
+    try{
+     const perm=await navigator.permissions?.query({name:'clipboard-read'});
+     canRead=perm?.state==='granted';
+    }catch{canRead=false;}
+    if(canRead){
+     try{
+      const actual=await navigator.clipboard.readText();
+      if(normalizeLines(actual)!==normalizeLines(raw)){
+       result={ok:false,code:'CLIPBOARD_MISMATCH',message:copyErrorGuide('CLIPBOARD_MISMATCH')};
+      }else{
+       verified='read';
+      }
+     }catch{
+      verified='write';
+     }
+    }
+   }
+   if(!result)result={ok:true,verified};
+  }catch(error){
+   const code=sanitizeCopyErrorCode(error);
+   result={ok:false,code,message:copyErrorGuide(code)};
+  }
+ }else if(fallbackExecCopy(raw)){
+  result={ok:true,verified:'exec'};
+ }else{
+  result={ok:false,code:'CLIPBOARD_UNAVAILABLE',message:copyErrorGuide('CLIPBOARD_UNAVAILABLE')};
+ }
+ markCopyButtonFeedback(button,result.ok,result.code);
+ const detail={...result,label,okMessage,source,button,shellCommand:Boolean(shellCommand),commandKey:commandKey||null};
+ document.dispatchEvent(new CustomEvent('ade:copy',{detail}));
+ return detail;
+}
+
 export function addMarkdownCopy(host,readSource,label='마크다운 원문 복사'){
  host.removeAttribute('role');
  let button=host.querySelector(':scope > [data-markdown-copy]');
  if(!button){button=document.createElement('button');button.type='button';button.dataset.markdownCopy='';setIcon(button,'copy',label);host.append(button);}
- button.onclick=async()=>{try{await navigator.clipboard.writeText(String(readSource()??''));button.title='마크다운 복사됨';}catch{button.title='복사하지 못했습니다. 본문을 선택해 Ctrl+C를 사용하세요.';}};return button;
+ button.onclick=()=>void copyTextVerified(String(readSource()??''),{label:'마크다운 원문',okMessage:'마크다운 원문을 복사했습니다.',source:'markdown',button});return button;
 }
 export function showMarkdownPreview(box,source,baseURL){
  const shell=document.createElement('article');shell.className='markdown-preview';const bar=document.createElement('div');bar.className='markdown-toolbar';
@@ -116,7 +217,17 @@ document.addEventListener('copy',event=>{
 });
 document.addEventListener('click',async event=>{
  const button=event.target.closest?.('[data-code-copy]');if(!button)return;
- const code=button.closest('.markdown-code')?.querySelector('pre code');if(!code)return;
- try{await navigator.clipboard.writeText(code.textContent);button.title='코드 복사됨';}catch{button.title='복사하지 못했습니다. 코드를 선택해 복사하세요.';}
+ const block=button.closest('.markdown-code');
+ const code=block?.querySelector('pre code');if(!code)return;
+ const shellCommand=block?.dataset.shellCommand==='1';
+ const commandKey=block?.dataset.commandKey||null;
+ await copyTextVerified(code.textContent,{
+  label:shellCommand?'명령 코드':'코드',
+  okMessage:shellCommand?'명령 코드가 복사되었습니다.':'코드가 복사되었습니다.',
+  source:'code',
+  button,
+  shellCommand,
+  commandKey,
+ });
 });
 document.addEventListener('selectionchange',()=>{if(!getSelection()?.isCollapsed)return;for(const el of document.querySelectorAll('.markdown-body')){const old=sources.get(el);if(old?.pending){const pending=old.pending;delete old.pending;setMarkdown(el,pending.source,pending.options);}}});

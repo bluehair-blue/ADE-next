@@ -1,6 +1,6 @@
 // 오른쪽 집중 보기(.session-reader)와 1600px 이상 고정 미리보기(.preview-pane).
 // 참여자 전환 칩, 의견 2열 비교, 4탭(응답 / 지시 · 도구 / 결과물 / 대화), 200ms 스트리밍 마크다운 배칭을 맡는다.
-import { setMarkdown, showMarkdownPreview, isMarkdownArtifact } from './markdown.js';
+import { setMarkdown, showMarkdownPreview, isMarkdownArtifact, copyTextVerified } from './markdown.js';
 import { statusMark, STATUS_NAMES, uiIcon } from './monitor-icons.js';
 import { artifactIcon } from './artifact-icons.js';
 import { showImagePreview, patchHTML } from './ui-interaction.js';
@@ -155,6 +155,37 @@ export function createThreadReader({
       setMarkdown(node.lastElementChild, part.text);
     });
     while (container.children.length > parts.length) container.lastElementChild.remove();
+    syncCommandBlockStates();
+  }
+
+  function syncCommandBlockStates() {
+    if (!activeProseEl || !detail?.thread) return;
+    const thread = detail.thread;
+    const tracked = !live.has(thread.status) && Array.isArray(thread.commandKeys) && thread.commandKeys.length > 0
+      ? new Set(thread.commandKeys)
+      : null;
+    const copied = new Set(thread.copiedKeys || []);
+    for (const block of activeProseEl.querySelectorAll('.markdown-code[data-shell-command="1"]')) {
+      const key = block.dataset.commandKey;
+      const btn = block.querySelector('[data-code-copy]');
+      if (!tracked || !key || !tracked.has(key)) {
+        delete block.dataset.shellCopy;
+        if (btn) {
+          btn.dataset.copyDefaultTitle = '명령 코드 복사';
+          btn.setAttribute('aria-label', '명령 코드 복사');
+          if (!btn.dataset.copyState) btn.title = '명령 코드 복사';
+        }
+        continue;
+      }
+      const done = copied.has(key);
+      block.dataset.shellCopy = done ? 'done' : 'pending';
+      if (btn) {
+        const label = done ? '명령 코드 다시 복사 (복사됨)' : '명령 코드 복사 (미복사)';
+        btn.dataset.copyDefaultTitle = label;
+        btn.setAttribute('aria-label', label);
+        if (!btn.dataset.copyState) btn.title = label;
+      }
+    }
   }
 
   // 응답이 여럿이면 마지막 응답의 머리부터 보인다. 마지막이 짧으면 브라우저가 맨 아래에 맞춰 앞 응답의 끝이 함께 보인다.
@@ -174,13 +205,8 @@ export function createThreadReader({
     return (stateRef?.projects || []).find(p => p.id === id)?.name || '';
   }
 
-  async function copyText(text, okMessage = '복사했습니다.') {
-    try {
-      await navigator.clipboard.writeText(String(text ?? ''));
-      onNotice?.(okMessage, false);
-    } catch {
-      onNotice?.('클립보드에 복사하지 못했습니다.', true);
-    }
+  async function copyText(text, okMessage = '복사되었습니다.', button = null) {
+    await copyTextVerified(String(text ?? ''), { label: okMessage, okMessage, source: 'reader', button });
   }
 
   async function renderArtifactInto(box, artifact, { force = false, controllerRef }) {
@@ -286,7 +312,7 @@ export function createThreadReader({
 
   pinnedCloseEl.onclick = () => { void setPinned(null); };
   pinnedRefreshEl.onclick = () => { if (pinnedArtifact) void setPinned(pinnedArtifact, { force: true, notifyServer: true }); };
-  pinnedCopyPathEl.onclick = () => { if (pinnedArtifact) void copyText(pinnedArtifact.path || pinnedArtifact.name || '', '파일 경로를 복사했습니다.'); };
+  pinnedCopyPathEl.onclick = () => { if (pinnedArtifact) void copyText(pinnedArtifact.path || pinnedArtifact.name || '', '파일 경로를 복사했습니다.', pinnedCopyPathEl); };
 
   function openStandalone(artifact) {
     if (!standaloneFile) standaloneReturnScroll = bodyEl.scrollTop;
@@ -616,7 +642,7 @@ export function createThreadReader({
         copyBtn.className = 'copy-btn';
         copyBtn.dataset.markdownCopy = '';
         copyBtn.textContent = '마크다운 원문 복사';
-        copyBtn.onclick = () => void copyText(op.output || '', '마크다운 원문을 복사했습니다.');
+        copyBtn.onclick = () => void copyText(op.output || '', '마크다운 원문을 복사했습니다.', copyBtn);
         head.append(label, copyBtn);
         col.append(head);
         if (op.error) {
@@ -655,7 +681,7 @@ export function createThreadReader({
         copyBtn.className = 'copy-btn';
         copyBtn.dataset.markdownCopy = '';
         copyBtn.textContent = '마크다운 원문 복사';
-        copyBtn.onclick = () => void copyText(lastAssistant.text, '마크다운 원문을 복사했습니다.');
+        copyBtn.onclick = () => void copyText(lastAssistant.text, '마크다운 원문을 복사했습니다.', copyBtn);
         bar.append(info, copyBtn);
         const content = document.createElement('div');
         setMarkdown(content, lastAssistant.text);
@@ -687,7 +713,7 @@ export function createThreadReader({
     copyBtn.className = 'copy-btn';
     copyBtn.dataset.markdownCopy = '';
     copyBtn.textContent = '마크다운 원문 복사';
-    copyBtn.onclick = () => void copyText(activeParticipant()?.output || '', '마크다운 원문을 복사했습니다.');
+    copyBtn.onclick = () => void copyText(activeParticipant()?.output || '', '마크다운 원문을 복사했습니다.', copyBtn);
     toolbar.append(statusInfo, copyBtn);
 
     const content = document.createElement('div');
@@ -739,7 +765,8 @@ export function createThreadReader({
       </details>
     `;
 
-    wrap.querySelector('.inst-copy-btn').onclick = () => void copyText(p.instruction || '', '지시 원문을 복사했습니다.');
+    const instCopyBtn = wrap.querySelector('.inst-copy-btn');
+    instCopyBtn.onclick = () => void copyText(p.instruction || '', '지시 원문을 복사했습니다.', instCopyBtn);
     const instEl = wrap.querySelector('.run-instruction');
     if (p.instruction) setMarkdown(instEl, p.instruction);
     else instEl.innerHTML = '<p class="muted">기록된 지시 원문이 없습니다.</p>';
@@ -850,8 +877,9 @@ export function createThreadReader({
     shell.querySelector('.inline-refresh-btn').onclick = () => {
       if (inlineArtifact) void selectInlineArtifact(inlineArtifact, { force: true, notifyServer: true });
     };
-    shell.querySelector('.inline-copy-path-btn').onclick = () => {
-      if (inlineArtifact) void copyText(inlineArtifact.path || inlineArtifact.name || '', '파일 경로를 복사했습니다.');
+    const inlineCopyBtn = shell.querySelector('.inline-copy-path-btn');
+    inlineCopyBtn.onclick = () => {
+      if (inlineArtifact) void copyText(inlineArtifact.path || inlineArtifact.name || '', '파일 경로를 복사했습니다.', inlineCopyBtn);
     };
     shell.querySelector('.pin-preview-btn').onclick = () => {
       if (inlineArtifact) void setPinned(inlineArtifact, { force: false, notifyServer: true });
@@ -909,7 +937,7 @@ export function createThreadReader({
         copyBtn.className = 'copy-btn';
         copyBtn.dataset.markdownCopy = '';
         copyBtn.textContent = '마크다운 원문 복사';
-        copyBtn.onclick = () => void copyText(msg.text || '', '응답 원문을 복사했습니다.');
+        copyBtn.onclick = () => void copyText(msg.text || '', '응답 원문을 복사했습니다.', copyBtn);
         head.append(copyBtn);
       }
       turn.append(head);
@@ -961,8 +989,9 @@ export function createThreadReader({
       standaloneRenderedKey = '';
       await renderArtifactInto(shell.querySelector('.preview-box'), refreshed, { force: true, controllerRef: standaloneCtrlHolder });
     };
-    shell.querySelector('.inline-copy-path-btn').onclick = () => {
-      void copyText(standaloneFile?.path || standaloneFile?.name || '', '파일 경로를 복사했습니다.');
+    const standaloneCopyBtn = shell.querySelector('.inline-copy-path-btn');
+    standaloneCopyBtn.onclick = () => {
+      void copyText(standaloneFile?.path || standaloneFile?.name || '', '파일 경로를 복사했습니다.', standaloneCopyBtn);
     };
     bodyEl.replaceChildren(shell);
     standaloneRenderedKey = `${artifact.id}:${artifact.version || ''}`;
@@ -1192,6 +1221,10 @@ export function createThreadReader({
       if (detailSeq !== null && typeof seq === 'number' && seq <= detailSeq) return;
       if (!detail || !session) return;
       if (detail.thread?.id === session.id) {
+        const nextCmdKeys = Array.isArray(session.commandKeys) ? session.commandKeys : detail.thread.commandKeys;
+        const copiedKeys = Array.isArray(nextCmdKeys)
+          ? nextCmdKeys.filter(k => (detail.thread.copiedKeys || []).includes(k))
+          : detail.thread.copiedKeys;
         Object.assign(detail.thread, {
           status: session.status,
           title: session.purpose || session.title || detail.thread.title,
@@ -1202,7 +1235,9 @@ export function createThreadReader({
           waitUntil: session.waitUntil ?? null,
           endedAt: session.endedAt ?? detail.thread.endedAt,
           tokens: session.tokens ?? detail.thread.tokens,
+          ...(Array.isArray(nextCmdKeys) ? { commandKeys: nextCmdKeys, copiedKeys: copiedKeys || [], uncopiedCommands: Math.max(0, nextCmdKeys.length - (copiedKeys?.length || 0)) } : {}),
         });
+        syncCommandBlockStates();
       }
       if (!detail.participants) return;
       const idx = detail.participants.findIndex(p => p.id === session.id);
@@ -1236,6 +1271,18 @@ export function createThreadReader({
           events: [],
         });
       }
+    },
+
+    syncCommandMarks(threadId, { copiedKeys, commandKeys, uncopiedCommands } = {}) {
+      if (!detail?.thread || detail.thread.id !== threadId) return;
+      if (Array.isArray(commandKeys) && commandKeys.length) detail.thread.commandKeys = commandKeys;
+      if (Array.isArray(copiedKeys)) detail.thread.copiedKeys = copiedKeys;
+      if (typeof uncopiedCommands === 'number') detail.thread.uncopiedCommands = uncopiedCommands;
+      else if (Array.isArray(detail.thread.commandKeys)) {
+        const set = new Set(detail.thread.copiedKeys || []);
+        detail.thread.uncopiedCommands = detail.thread.commandKeys.filter(k => !set.has(k)).length;
+      }
+      syncCommandBlockStates();
     },
 
     onArtifactEvent(artifact, runId) {

@@ -5,7 +5,7 @@ import { captureDrag, patchHTML } from './ui-interaction.js';
 import { monitorEvents } from './monitor-events.js';
 import { installClientDebug, api } from './client-debug.js';
 import { toolActivityLine } from './monitor-data.js';
-import { createThreadList, isThreadRunning, isThreadFailed } from './thread-list.js';
+import { createThreadList, isThreadRunning, isThreadFailed, isThreadUncopied, isThreadCopyDone } from './thread-list.js';
 import { createThreadReader } from './thread-reader.js';
 
 const clientDebug = installClientDebug();
@@ -28,6 +28,7 @@ const state = {
   providers: [],
   artifacts: [],
   threads: new Map(),
+  sessionSummaries: {},
   nextCursor: null,
   counts: null,
   countsQuery: '',
@@ -76,14 +77,67 @@ const reloadedParents = new Set();
 
 clientDebug.context(() => ({ surface: 'monitor', projectId: state.projectId, threadId: state.selectedId }));
 
+function hideNotice() {
+  const el = $('#notice');
+  if (!el) return;
+  clearTimeout(noticeTimer);
+  noticeTimer = null;
+  el.hidden = true;
+}
+
 function notice(message, isError = false) {
   const el = $('#notice');
-  el.textContent = String(message ?? '');
-  el.classList.toggle('error', isError);
-  el.hidden = false;
+  el.replaceChildren();
   clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(() => { el.hidden = true; }, 6000);
+  if (message && typeof message === 'object') {
+    const kind = message.kind === 'error' ? 'error' : message.kind === 'ok' ? 'ok' : 'info';
+    el.className = kind === 'info' ? '' : kind;
+    el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+
+    const icon = document.createElement('span');
+    icon.className = 'notice-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = kind === 'error' ? '!' : kind === 'ok' ? '✓' : 'i';
+
+    const body = document.createElement('div');
+    body.className = 'notice-body';
+
+    const head = document.createElement('div');
+    head.className = 'notice-head';
+    const title = document.createElement('span');
+    title.className = 'notice-title';
+    title.textContent = String(message.title ?? '');
+    head.append(title);
+    if (message.code) {
+      const code = document.createElement('code');
+      code.className = 'notice-code';
+      code.textContent = String(message.code);
+      head.append(code);
+    }
+    body.append(head);
+
+    if (message.hint) {
+      const hint = document.createElement('span');
+      hint.className = 'notice-hint';
+      hint.textContent = String(message.hint);
+      body.append(hint);
+    }
+
+    el.append(icon, body);
+    el.hidden = false;
+    const duration = Number(message.duration) || (kind === 'error' ? 6000 : 2400);
+    noticeTimer = setTimeout(hideNotice, duration);
+    return;
+  }
+
+  el.className = isError ? 'error' : '';
+  el.setAttribute('role', isError ? 'alert' : 'status');
+  el.textContent = String(message ?? '');
+  el.hidden = false;
+  noticeTimer = setTimeout(hideNotice, 6000);
 }
+
+$('#notice')?.addEventListener('click', hideNotice);
 
 async function getJson(url, signal) {
   const res = await api(url, { method: 'GET', ...(signal ? { signal } : {}) });
@@ -99,7 +153,7 @@ async function postJson(url, payload) {
     body: JSON.stringify(payload ?? {}),
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `요청 실패 (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(body.error || `요청 실패 (${res.status})`), { status: res.status });
   return body;
 }
 
@@ -216,6 +270,7 @@ const listView = createThreadList({
   countAllEl: $('#count-all'),
   countRunningEl: $('#count-running'),
   countFailedEl: $('#count-failed'),
+  countUncopiedEl: $('#count-uncopied'),
   onSelectThread(id) {
     void selectThread(id, { manual: true, participantId: null });
   },
@@ -254,6 +309,7 @@ const listView = createThreadList({
 function listContext() {
   return {
     threads: state.threads,
+    sessionSummaries: state.sessionSummaries,
     projectId: state.projectId,
     selectedId: state.selectedId,
     participantId: state.participantId,
@@ -351,7 +407,9 @@ function renderAll() {
     btn.setAttribute('aria-selected', String(active));
   }
   for (const btn of $$('[data-filter]')) {
-    btn.classList.toggle('active', btn.dataset.filter === state.filter);
+    const active = btn.dataset.filter === state.filter;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
   }
   listView.render(listContext());
   reader.sync(state);
@@ -381,6 +439,10 @@ function markThreadRead(threadId, { forcePost = false } = {}) {
 }
 
 function applyEventToReader(event) {
+  if (event.type === 'copy_mark' && event.threadId) {
+    applyCopyMark(event, { seq: event.seq });
+    return;
+  }
   if (event.type === 'session' && event.session) {
     reader.syncParticipantSession(event.session, event.seq);
     return;
@@ -440,6 +502,15 @@ async function selectThread(targetKey, { manual = false, participantId = null, p
       const existing = state.threads.get(resolvedId);
       const newerExisting = existing?._eventSeq && typeof detail.seq === 'number' && existing._eventSeq > detail.seq;
       const merged = newerExisting ? { ...detail.thread, ...existing } : { ...(existing || {}), ...detail.thread };
+      // 복사 완료 표시는 단조 증가하므로 상세 응답과 기존 로컬 상태의 합집합을 유지해 늦은 상세가 완료 상태를 되돌리지 않게 한다.
+      const cmdKeys = Array.isArray(merged.commandKeys) ? merged.commandKeys : [];
+      if (cmdKeys.length) {
+        const unionCopied = new Set([...(detail.thread.copiedKeys || []), ...(existing?.copiedKeys || [])]);
+        merged.copiedKeys = cmdKeys.filter(k => unionCopied.has(k));
+        merged.uncopiedCommands = Math.max(0, cmdKeys.length - merged.copiedKeys.length);
+        detail.thread.copiedKeys = merged.copiedKeys;
+        detail.thread.uncopiedCommands = merged.uncopiedCommands;
+      }
       // 읽음 요청이 서버에 닿기 전에 떠난 조회는 안 읽음을 들고 돌아온다.
       if (manual || readSentIds.has(resolvedId)) {
         merged.unread = false;
@@ -520,6 +591,7 @@ async function loadThreads({ reset = true, keepLoadedSize = false } = {}) {
   if (controller && (controller.signal.aborted || controller !== threadsController)) return;
   if (reset) {
     state.threads.clear();
+    state.sessionSummaries = {};
     // 조건이 같으면 다시 읽어도 목록에 없던 상위 지시는 여전히 없다. 여기서 늘 비우면 필터나 검색을 건 동안 그 보조 작업의 이벤트마다 목록을 다시 읽는다.
     const scope = `${state.projectId || ''}\0${state.filter}\0${queryText}`;
     if (scope !== loadedScope) {
@@ -534,11 +606,15 @@ async function loadThreads({ reset = true, keepLoadedSize = false } = {}) {
     }
     state.threads.set(t.id, t);
   }
+  if (res.sessions && typeof res.sessions === 'object') {
+    Object.assign(state.sessionSummaries, res.sessions);
+  }
   if (res.counts) {
     state.counts = {
       all: Number(res.counts.all) || 0,
       running: Number(res.counts.running) || 0,
       failed: Number(res.counts.failed) || 0,
+      uncopied: Number(res.counts.uncopied) || 0,
     };
     state.countsQuery = queryText.toLocaleLowerCase();
   }
@@ -572,6 +648,7 @@ function scheduleCountsRefresh() {
         all: Number(res.counts.all) || 0,
         running: Number(res.counts.running) || 0,
         failed: Number(res.counts.failed) || 0,
+        uncopied: Number(res.counts.uncopied) || 0,
       };
       state.countsQuery = queryText.toLocaleLowerCase();
       scheduleRender();
@@ -621,11 +698,71 @@ function adjustCountsForThread(prevThread, nextThread) {
   const wasPresent = Boolean(prevThread);
   const wasRun = wasPresent && isThreadRunning(prevThread);
   const wasFail = wasPresent && isThreadFailed(prevThread);
+  const wasUncopied = wasPresent && isThreadUncopied(prevThread);
   const nowRun = isThreadRunning(nextThread);
   const nowFail = isThreadFailed(nextThread);
+  const nowUncopied = isThreadUncopied(nextThread);
   if (!wasPresent) state.counts.all += 1;
   state.counts.running = Math.max(0, state.counts.running + (nowRun ? 1 : 0) - (wasRun ? 1 : 0));
   state.counts.failed = Math.max(0, state.counts.failed + (nowFail ? 1 : 0) - (wasFail ? 1 : 0));
+  state.counts.uncopied = Math.max(0, (state.counts.uncopied || 0) + (nowUncopied ? 1 : 0) - (wasUncopied ? 1 : 0));
+}
+
+function adjustSessionSummaryForThread(prevThread, nextThread) {
+  const convKey = nextThread?.conversationKey || prevThread?.conversationKey;
+  if (!convKey) return;
+  const summary = state.sessionSummaries[convKey];
+  if (!summary) return;
+  const wasPresent = Boolean(prevThread);
+  const wasUncopied = wasPresent && isThreadUncopied(prevThread);
+  const wasDone = wasPresent && isThreadCopyDone(prevThread);
+  const nowUncopied = isThreadUncopied(nextThread);
+  const nowDone = isThreadCopyDone(nextThread);
+  if (!wasPresent) summary.total = (summary.total || 0) + 1;
+  summary.uncopied = Math.max(0, (summary.uncopied || 0) + (nowUncopied ? 1 : 0) - (wasUncopied ? 1 : 0));
+  summary.copied = Math.max(0, (summary.copied || 0) + (nowDone ? 1 : 0) - (wasDone ? 1 : 0));
+}
+
+function applyCopyMark(mark, { seq = null } = {}) {
+  if (!mark?.threadId) return;
+  const thread = state.threads.get(mark.threadId);
+  if (thread) {
+    const prevSnapshot = {
+      status: thread.status,
+      hasFailure: thread.hasFailure,
+      children: thread.children,
+      conversationKey: thread.conversationKey,
+      commandKeys: thread.commandKeys,
+      copiedKeys: thread.copiedKeys,
+      uncopiedCommands: thread.uncopiedCommands,
+    };
+    const nextCmdKeys = Array.isArray(mark.commandKeys) && mark.commandKeys.length
+      ? mark.commandKeys
+      : thread.commandKeys;
+    const copiedSet = new Set(Array.isArray(mark.copiedKeys) ? mark.copiedKeys : (thread.copiedKeys || []));
+    if (mark.key) copiedSet.add(mark.key);
+    const copiedKeys = Array.isArray(nextCmdKeys)
+      ? nextCmdKeys.filter(k => copiedSet.has(k))
+      : [...copiedSet];
+    const uncopiedCommands = typeof mark.uncopiedCommands === 'number'
+      ? mark.uncopiedCommands
+      : (Array.isArray(nextCmdKeys) ? Math.max(0, nextCmdKeys.length - copiedKeys.length) : 0);
+    if (Array.isArray(nextCmdKeys)) thread.commandKeys = nextCmdKeys;
+    thread.copiedKeys = copiedKeys;
+    thread.uncopiedCommands = uncopiedCommands;
+    if (typeof seq === 'number') thread._eventSeq = Math.max(thread._eventSeq || 0, seq);
+    adjustCountsForThread(prevSnapshot, thread);
+    adjustSessionSummaryForThread(prevSnapshot, thread);
+    if (state.countsQuery) scheduleCountsRefresh();
+  } else {
+    scheduleCountsRefresh();
+  }
+  reader.syncCommandMarks(mark.threadId, {
+    copiedKeys: mark.copiedKeys,
+    commandKeys: mark.commandKeys,
+    uncopiedCommands: mark.uncopiedCommands,
+  });
+  scheduleRender();
 }
 
 function applySessionEvent(event) {
@@ -672,7 +809,15 @@ function applySessionEvent(event) {
       reader.syncParticipantSession(s, event.seq);
       return;
     }
-    const prevSnapshot = { status: parent.status, hasFailure: parent.hasFailure, children: (parent.children || []).map(c => ({ status: c.status })) };
+    const prevSnapshot = {
+      status: parent.status,
+      hasFailure: parent.hasFailure,
+      children: (parent.children || []).map(c => ({ status: c.status })),
+      conversationKey: parent.conversationKey,
+      commandKeys: parent.commandKeys,
+      copiedKeys: parent.copiedKeys,
+      uncopiedCommands: parent.uncopiedCommands,
+    };
     const kids = parent.children ? [...parent.children] : [];
     const idx = kids.findIndex(k => k.id === s.id);
     const isViewingParent = state.selectedId === parent.id && !reader.isShowingStandaloneFile();
@@ -689,6 +834,7 @@ function applySessionEvent(event) {
     if (typeof event.seq === 'number') parent._eventSeq = event.seq;
     if (parent.unread) readSentIds.delete(parent.id);
     adjustCountsForThread(prevSnapshot, parent);
+    adjustSessionSummaryForThread(prevSnapshot, parent);
     if (isViewingParent && endedNow && !isThreadRunning(parent)) {
       readSentIds.delete(parent.id);
       markThreadRead(parent.id, { forcePost: true });
@@ -703,6 +849,14 @@ function applySessionEvent(event) {
   const isViewing = state.selectedId === s.id && !reader.isShowingStandaloneFile();
   const endedNow = !live.has(s.status) && (!existing || live.has(existing.status));
   const kids = existing?.children || [];
+  const nextCmdKeys = !live.has(s.status) && Array.isArray(s.commandKeys)
+    ? s.commandKeys
+    : existing?.commandKeys;
+  const hasCommands = Array.isArray(nextCmdKeys) && nextCmdKeys.length > 0;
+  const nextCopiedKeys = hasCommands
+    ? nextCmdKeys.filter(k => (existing?.copiedKeys || []).includes(k))
+    : [];
+  const nextUncopied = hasCommands ? Math.max(0, nextCmdKeys.length - nextCopiedKeys.length) : 0;
   const nextThread = {
     ...(existing || { children: [], opinions: 0, tasks: 0, artifacts: 0 }),
     ...rowShape,
@@ -710,6 +864,7 @@ function applySessionEvent(event) {
     children: kids,
     hasFailure: s.status === 'failed' || kids.some(k => k.status === 'failed'),
     unread: isViewing ? false : (endedNow ? true : Boolean(existing?.unread && !live.has(s.status))),
+    ...(hasCommands ? { commandKeys: nextCmdKeys, copiedKeys: nextCopiedKeys, uncopiedCommands: nextUncopied } : {}),
   };
   if (nextThread.unread) readSentIds.delete(s.id);
 
@@ -722,6 +877,7 @@ function applySessionEvent(event) {
   const known = existing || (replacedConv ? { status: 'completed', hasFailure: false, children: [] } : null);
   if (!known && (state.filter !== 'all' || state.nextCursor)) scheduleCountsRefresh();
   else adjustCountsForThread(known, nextThread);
+  adjustSessionSummaryForThread(known, nextThread);
   state.threads.set(s.id, nextThread);
   if (isViewing && endedNow && !isThreadRunning(nextThread)) {
     readSentIds.delete(s.id);
@@ -740,8 +896,15 @@ function applyEvent(event) {
   if (event.seq && event.seq <= lastSeq) return;
   if (event.seq) lastSeq = Math.max(lastSeq, Number(event.seq));
 
-  if (detailInFlight && ['session', 'output', 'usage', 'tool_start', 'tool_end', 'tool_error', 'run_finished', 'run_failed', 'cancelled', 'progress', 'artifact'].includes(event.type)) {
+  if (detailInFlight && ['session', 'copy_mark', 'output', 'usage', 'tool_start', 'tool_end', 'tool_error', 'run_finished', 'run_failed', 'cancelled', 'progress', 'artifact'].includes(event.type)) {
     if (pendingDetailEvents.length < 5000) pendingDetailEvents.push(event);
+  }
+
+  if (event.type === 'copy_mark' && event.threadId) {
+    if (!state.projectId || !event.projectId || event.projectId === state.projectId) {
+      applyCopyMark(event, { seq: event.seq });
+    }
+    return;
   }
 
   if (event.type === 'session') {
@@ -935,7 +1098,48 @@ document.addEventListener('click', event => {
   }
 });
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && !projectMenu.hidden) closeProjectMenu();
+  if (event.key === 'Escape') {
+    if (!projectMenu.hidden) closeProjectMenu();
+    if (!$('#notice').hidden) hideNotice();
+  }
+});
+
+document.addEventListener('ade:copy', event => {
+  const info = event.detail;
+  if (!info) return;
+  if (info.ok) {
+    notice({
+      kind: 'ok',
+      title: info.okMessage || '클립보드에 복사되었습니다.',
+      duration: 2400,
+    });
+    const inActiveResponse = Boolean(info.button?.closest?.('#session-reader .run-output-stream'));
+    const activeThreadId = reader.currentThreadId();
+    const activeThread = activeThreadId ? state.threads.get(activeThreadId) : null;
+    const alreadyCopied = Boolean(activeThread?.copiedKeys?.includes(info.commandKey));
+    if (info.shellCommand && info.commandKey && inActiveResponse && activeThreadId && !alreadyCopied) {
+      postJson(`/api/threads/${encodeURIComponent(activeThreadId)}/copy`, { key: info.commandKey })
+        .then(res => applyCopyMark(res))
+        .catch(err => {
+          if (err?.status === 422) return;
+          notice({
+            kind: 'error',
+            title: '복사 완료 상태를 저장하지 못했습니다.',
+            code: err?.status ? `HTTP_${err.status}` : 'COPY_SYNC_ERROR',
+            hint: err?.message || '잠시 후 다시 시도해 주세요.',
+            duration: 6000,
+          });
+        });
+    }
+  } else {
+    notice({
+      kind: 'error',
+      title: '클립보드 복사에 실패했습니다.',
+      code: info.code || 'CLIPBOARD_ERROR',
+      hint: info.message || '내용을 직접 선택해 Ctrl+C로 복사하세요.',
+      duration: 6000,
+    });
+  }
 });
 
 for (const btn of $$('[data-mode]')) {

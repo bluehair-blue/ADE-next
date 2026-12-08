@@ -49,9 +49,10 @@
         <input id="master-search" class="search-input" type="search" placeholder="지시 · 대화 · 결과물 찾기" aria-label="지시 · 대화 · 결과물 찾기" autocomplete="off">
       </div>
       <div id="filter-chips" class="filter-chips" role="group" aria-label="상태 필터">
-        <button data-filter="all" class="chip active" type="button">전체 <span id="count-all">0</span></button>
-        <button data-filter="running" class="chip" type="button">진행 중 <span id="count-running">0</span></button>
-        <button data-filter="failed" class="chip err-chip" type="button">실패 <span id="count-failed">0</span></button>
+        <button data-filter="all" class="chip active" type="button" aria-pressed="true">전체 <span id="count-all">0</span></button>
+        <button data-filter="running" class="chip" type="button" aria-pressed="false">진행 중 <span id="count-running">0</span></button>
+        <button data-filter="failed" class="chip err-chip" type="button" aria-pressed="false">실패 <span id="count-failed">0</span></button>
+        <button data-filter="uncopied" class="chip copy-chip" type="button" aria-pressed="false">미복사 <span id="count-uncopied">0</span></button>
       </div>
     </div>
 

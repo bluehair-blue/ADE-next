@@ -1,4 +1,4 @@
-// 왼쪽 탐색 열(.master-pane): 날짜 구획별 지시 목록(Map 행 재사용), 하위 참여 펼침, [파일] 모드 폴더 트리.
+// 왼쪽 탐색 열(.master-pane): 날짜 구획별 세션 토글 트리(Map 행 재사용), 하위 참여 펼침, [파일] 모드 폴더 트리.
 import { statusMark } from './monitor-icons.js';
 import { artifactIcon, artifactLabel } from './artifact-icons.js';
 import { THREAD_ERAS, threadEra, threadRowTime, sessionWait, threadSummaryParts } from './monitor-data.js';
@@ -27,6 +27,45 @@ export function isThreadFailed(thread) {
   return Boolean(thread?.hasFailure || thread?.status === 'failed' || (thread?.children || []).some(c => c.status === 'failed'));
 }
 
+export function isThreadUncopied(thread) {
+  return !isThreadRunning(thread) && (Number(thread?.uncopiedCommands) || 0) > 0;
+}
+
+export function isThreadCopyDone(thread) {
+  return !isThreadRunning(thread)
+    && Array.isArray(thread?.commandKeys)
+    && thread.commandKeys.length > 0
+    && (Number(thread?.uncopiedCommands) || 0) === 0;
+}
+
+function updateCopyBadge(el, { pendingCount = 0, done = false, alwaysShowCount = false } = {}) {
+  if (!el) return;
+  if (pendingCount > 0) {
+    const label = alwaysShowCount || pendingCount > 1 ? `미복사 ${pendingCount}` : '미복사';
+    const html = `<span class="badge-dot" aria-hidden="true"></span>${esc(label)}`;
+    el.className = 'copy-badge is-pending';
+    el.title = `직접 복사해야 하는 명령 ${pendingCount}건이 남아 있습니다`;
+    el.hidden = false;
+    if (el._html !== html) {
+      el._html = html;
+      el.innerHTML = html;
+    }
+    return;
+  }
+  if (done) {
+    const html = '<span class="badge-check" aria-hidden="true">✓</span>복사됨';
+    el.className = 'copy-badge is-done';
+    el.title = '안내된 명령을 모두 복사했습니다';
+    el.hidden = false;
+    if (el._html !== html) {
+      el._html = html;
+      el.innerHTML = html;
+    }
+    return;
+  }
+  el.hidden = true;
+}
+
 export function createThreadList({
   listEl,
   filePaneEl,
@@ -36,6 +75,7 @@ export function createThreadList({
   countAllEl,
   countRunningEl,
   countFailedEl,
+  countUncopiedEl,
   onSelectThread,
   onSelectParticipant,
   onLoadMore,
@@ -43,6 +83,13 @@ export function createThreadList({
   onOpenFile,
 }) {
   const itemNodes = new Map();
+  const sessionNodes = new Map();
+  const userToggled = new Map();
+  const filteredToggled = new Map();
+  let lastFilterScope = '';
+  let sessionDomSeq = 0;
+  let lastCtx = null;
+
   const eraNodes = new Map(THREAD_ERAS.map(([id, label]) => {
     const div = document.createElement('div');
     div.className = 'era-label';
@@ -58,7 +105,21 @@ export function createThreadList({
   moreBtn.textContent = '이전 지시 더 보기';
   moreBtn.onclick = () => onLoadMore?.();
 
+  function activeToggleMap(ctx) {
+    const q = String(ctx?.query || '').trim();
+    const filtered = Boolean(q) || (ctx?.filter && ctx.filter !== 'all');
+    return filtered ? filteredToggled : userToggled;
+  }
+
   listEl.addEventListener('click', event => {
+    const sessionRow = event.target.closest('.session-row[data-session-key]');
+    if (sessionRow) {
+      const key = sessionRow.dataset.sessionKey;
+      const currentlyExpanded = sessionRow.getAttribute('aria-expanded') === 'true';
+      activeToggleMap(lastCtx).set(key, !currentlyExpanded);
+      if (lastCtx) renderThreads(lastCtx);
+      return;
+    }
     const sub = event.target.closest('.sub-row[data-thread-id]');
     if (sub) {
       onSelectParticipant?.(sub.dataset.threadId, sub.dataset.participantId);
@@ -68,6 +129,18 @@ export function createThreadList({
     if (row) {
       onSelectThread?.(row.dataset.threadId);
     }
+  });
+
+  listEl.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    const group = event.target.closest?.('.session-group.expanded');
+    if (!group) return;
+    const key = group.dataset.sessionKey;
+    if (!key) return;
+    event.preventDefault();
+    activeToggleMap(lastCtx).set(key, false);
+    if (lastCtx) renderThreads(lastCtx);
+    group.querySelector('.session-row')?.focus();
   });
 
   fileListEl.addEventListener('click', event => {
@@ -107,6 +180,7 @@ export function createThreadList({
         <div class="row-top">
           <span class="status-glyph"></span>
           <span class="row-title"></span>
+          <span class="copy-badge" hidden></span>
           <span class="row-time"></span>
         </div>
         <div class="row-meta"></div>
@@ -116,6 +190,34 @@ export function createThreadList({
       <div class="sub-list" hidden></div>
     `;
     itemNodes.set(id, node);
+    return node;
+  }
+
+  function ensureSessionNode(key) {
+    let node = sessionNodes.get(key);
+    if (node) return node;
+    const seq = ++sessionDomSeq;
+    const panelId = `sess-tree-${seq}`;
+    const titleId = `sess-title-${seq}`;
+    node = document.createElement('div');
+    node.className = 'session-group';
+    node.dataset.sessionKey = key;
+    node.innerHTML = `
+      <button type="button" class="session-row" data-session-key="${esc(key)}" aria-expanded="false" aria-controls="${panelId}">
+        <span class="session-head-top">
+          <span class="tree-chevron" aria-hidden="true">▾</span>
+          <span class="status-glyph"></span>
+          <span id="${titleId}" class="session-title"></span>
+          <span class="row-time"></span>
+        </span>
+        <span class="session-head-sub">
+          <span class="session-meta"></span>
+          <span class="copy-badge" hidden></span>
+        </span>
+      </button>
+      <div id="${panelId}" class="session-children" role="group" aria-labelledby="${titleId}" hidden></div>
+    `;
+    sessionNodes.set(key, node);
     return node;
   }
 
@@ -164,7 +266,7 @@ export function createThreadList({
     return '';
   }
 
-  function updateItemNode(node, thread, ctx) {
+  function updateItemNode(node, thread, ctx, { leaf = false } = {}) {
     const { selectedId, participantId, projectId, projects, workers, providerLabel, activities, now } = ctx;
     const selected = thread.id === selectedId;
     const running = isThreadRunning(thread);
@@ -177,8 +279,12 @@ export function createThreadList({
 
     node.classList.toggle('selected', selected);
     node.classList.toggle('unread', Boolean(thread.unread && !running));
+    node.classList.toggle('session-leaf', leaf);
     node.dataset.status = status;
     node.dataset.kind = thread.kind || 'instruction';
+    const pendingCount = isThreadUncopied(thread) ? Number(thread.uncopiedCommands) || 0 : 0;
+    const copyDone = isThreadCopyDone(thread);
+    node.dataset.copyState = pendingCount > 0 ? 'pending' : copyDone ? 'done' : '';
 
     const rowBtn = node.querySelector('.thread-row');
     rowBtn.setAttribute('aria-current', selected ? 'true' : 'false');
@@ -196,9 +302,10 @@ export function createThreadList({
     setText(titleEl, titleText);
     titleEl.title = titleText;
 
+    updateCopyBadge(node.querySelector('.row-top > .copy-badge'), { pendingCount, done: copyDone, alwaysShowCount: false });
     setText(node.querySelector('.row-time'), threadRowTime(thread, now));
 
-    const projName = !projectId && thread.projectId
+    const projName = !projectId && thread.projectId && leaf
       ? (projects.find(p => p.id === thread.projectId)?.name || '')
       : '';
     const metaText = threadSummaryParts(thread, { providerLabel, projectName: projName }).join(' · ');
@@ -274,6 +381,101 @@ export function createThreadList({
     }
   }
 
+  function updateSessionNode(node, group, ctx) {
+    const { selectedId, projectId, projects, workers, providerLabel, filter, query, sessionSummaries, now } = ctx;
+    const summary = sessionSummaries?.[group.key] || null;
+    const latest = group.threads[0];
+    const hasRunning = group.threads.some(isThreadRunning);
+    const hasWaiting = group.threads.some(t => effectiveStatus(t) === 'waiting');
+    const hasFailed = group.threads.some(isThreadFailed);
+    const hasSelected = group.threads.some(t => t.id === selectedId);
+    const hasUnread = group.threads.some(t => t.unread && !isThreadRunning(t));
+    const isFiltered = Boolean(String(query || '').trim()) || filter !== 'all';
+    const hasFocusInside = Boolean(node.querySelector('.session-children')?.contains(document.activeElement));
+
+    const toggleMap = isFiltered ? filteredToggled : userToggled;
+    const manual = toggleMap.get(group.key);
+    const expanded = manual !== undefined ? manual : (hasRunning || hasSelected || isFiltered || hasFocusInside);
+
+    const status = hasWaiting ? 'waiting' : hasRunning ? 'running' : hasFailed ? 'failed' : 'completed';
+    const waitingThread = hasWaiting ? group.threads.find(t => effectiveStatus(t) === 'waiting') : null;
+    const wait = waitingThread ? sessionWait(waitingThread, workerOf(workers, waitingThread.workerId), now) : null;
+
+    const localUncopied = group.threads.filter(isThreadUncopied).length;
+    const localCopied = group.threads.filter(isThreadCopyDone).length;
+    const uncopiedCount = summary && typeof summary.uncopied === 'number' ? summary.uncopied : localUncopied;
+    const copiedCount = summary && typeof summary.copied === 'number' ? summary.copied : localCopied;
+    const totalCount = summary && typeof summary.total === 'number' && !isFiltered
+      ? Math.max(summary.total, group.threads.length)
+      : group.threads.length;
+
+    node.classList.toggle('expanded', expanded);
+    node.classList.toggle('has-selected', hasSelected);
+    node.classList.toggle('has-unread', hasUnread);
+    node.dataset.status = status;
+    node.dataset.copyState = uncopiedCount > 0 ? 'pending' : copiedCount > 0 ? 'done' : '';
+
+    const rowBtn = node.querySelector('.session-row');
+    rowBtn.setAttribute('aria-expanded', String(expanded));
+
+    const glyph = rowBtn.querySelector('.status-glyph');
+    glyph.className = glyphClass(status);
+    const markHtml = statusMark(status, { remaining: wait?.fraction });
+    if (glyph._markHtml !== markHtml) {
+      glyph._markHtml = markHtml;
+      glyph.innerHTML = markHtml;
+    }
+
+    const titleText = summary?.title
+      || group.threads.find(t => t.conversationTitle)?.conversationTitle
+      || group.threads.at(-1)?.title
+      || latest?.title
+      || '제목 없는 세션';
+    const titleEl = rowBtn.querySelector('.session-title');
+    setText(titleEl, titleText);
+    titleEl.title = titleText;
+
+    const timeRef = hasRunning
+      ? (group.threads.find(isThreadRunning) || latest)
+      : { startedAt: group.latestStartedAt, status };
+    setText(rowBtn.querySelector('.row-time'), threadRowTime(timeRef, now));
+
+    const projName = !projectId && latest?.projectId
+      ? (projects.find(p => p.id === latest.projectId)?.name || '')
+      : '';
+    const metaParts = [
+      `${totalCount}건`,
+      providerLabel(latest?.provider) || latest?.model || '',
+      projName,
+    ].filter(Boolean);
+    setText(rowBtn.querySelector('.session-meta'), metaParts.join(' · '));
+
+    updateCopyBadge(rowBtn.querySelector('.session-head-sub > .copy-badge'), {
+      pendingCount: uncopiedCount,
+      done: uncopiedCount === 0 && copiedCount > 0,
+      alwaysShowCount: true,
+    });
+
+    const childrenEl = node.querySelector('.session-children');
+    childrenEl.hidden = !expanded;
+
+    const childNodes = group.threads.map(thread => {
+      const childNode = ensureItemNode(thread.id);
+      updateItemNode(childNode, thread, ctx, { leaf: false });
+      return childNode;
+    });
+    let cursor = childrenEl.firstChild;
+    for (const target of childNodes) {
+      if (target !== cursor) childrenEl.insertBefore(target, cursor);
+      else cursor = cursor.nextSibling;
+    }
+    while (cursor) {
+      const next = cursor.nextSibling;
+      cursor.remove();
+      cursor = next;
+    }
+  }
+
   function matchesQuery(thread, q, { projects, artifactNamesByRun }) {
     if (!q) return true;
     const projName = projects.find(p => p.id === thread.projectId)?.name || '';
@@ -281,6 +483,7 @@ export function createThreadList({
       .flatMap(item => artifactNamesByRun.get(item.runId) || []);
     return [
       thread.title,
+      thread.conversationTitle,
       thread.error,
       projName,
       ...(thread.children || []).flatMap(c => [c.title, c.error]),
@@ -289,6 +492,7 @@ export function createThreadList({
   }
 
   function renderThreads(ctx) {
+    lastCtx = ctx;
     const {
       threads,
       projectId,
@@ -302,6 +506,11 @@ export function createThreadList({
     } = ctx;
     const now = ctx.now || Date.now();
     const q = String(query || '').trim().toLocaleLowerCase();
+    const filterScope = `${filter || 'all'}\0${q}`;
+    if (filterScope !== lastFilterScope) {
+      lastFilterScope = filterScope;
+      filteredToggled.clear();
+    }
     const artifactNamesByRun = new Map();
     for (const a of artifacts || []) {
       if (!a.runId) continue;
@@ -318,21 +527,29 @@ export function createThreadList({
     const allCount = useServerCounts ? counts.all : sorted.length;
     const runningCount = useServerCounts ? counts.running : sorted.filter(isThreadRunning).length;
     const failedCount = useServerCounts ? counts.failed : sorted.filter(isThreadFailed).length;
+    const uncopiedCount = useServerCounts && typeof counts.uncopied === 'number'
+      ? counts.uncopied
+      : sorted.filter(isThreadUncopied).length;
     setText(countAllEl, allCount);
     setText(countRunningEl, runningCount);
     setText(countFailedEl, failedCount);
+    setText(countUncopiedEl, uncopiedCount);
 
     const visible = filter === 'running'
       ? sorted.filter(isThreadRunning)
       : filter === 'failed'
         ? sorted.filter(isThreadFailed)
-        : sorted;
+        : filter === 'uncopied'
+          ? sorted.filter(isThreadUncopied)
+          : sorted;
 
     listEl.dataset.sessions = String(allCount);
     listEl.dataset.liveSessions = String(runningCount);
 
     const desired = [];
     const seenIds = new Set();
+    const seenSessionKeys = new Set();
+
     if (!visible.length) {
       emptyEl.textContent = q
         ? '일치하는 지시나 대화가 없습니다'
@@ -340,18 +557,60 @@ export function createThreadList({
           ? '진행 중인 지시가 없습니다'
           : filter === 'failed'
             ? '실패한 지시가 없습니다'
-            : 'Pi 콘솔에 지시하면 여기에 나타납니다';
+            : filter === 'uncopied'
+              ? '복사하지 않은 명령이 있는 지시가 없습니다'
+              : 'Pi 콘솔에 지시하면 여기에 나타납니다';
       desired.push(emptyEl);
     } else {
+      // 같은 conversationKey의 지시들을 하나의 세션 그룹으로 묶고, 키 없는 단독 지시·이전 대화는 잎 행으로 둔다.
+      const sessionMap = new Map();
+      const entries = [];
+      for (const thread of visible) {
+        seenIds.add(thread.id);
+        if (thread.kind !== 'conversation' && thread.conversationKey) {
+          let group = sessionMap.get(thread.conversationKey);
+          if (!group) {
+            group = {
+              type: 'session',
+              key: thread.conversationKey,
+              threads: [],
+              latestStartedAt: thread.startedAt,
+            };
+            sessionMap.set(thread.conversationKey, group);
+            entries.push(group);
+          }
+          group.threads.push(thread);
+          if (stamp(thread.startedAt) > stamp(group.latestStartedAt)) {
+            group.latestStartedAt = thread.startedAt;
+          }
+        } else {
+          entries.push({
+            type: 'leaf',
+            id: thread.id,
+            thread,
+            latestStartedAt: thread.startedAt,
+          });
+        }
+      }
+      entries.sort((a, b) => stamp(b.latestStartedAt) - stamp(a.latestStartedAt)
+        || String(a.key || a.id).localeCompare(String(b.key || b.id)));
+
+      const renderCtx = { ...ctx, now };
       for (const [eraId] of THREAD_ERAS) {
-        const group = visible.filter(t => threadEra(t.startedAt, now) === eraId);
-        if (!group.length) continue;
+        const eraGroup = entries.filter(entry => threadEra(entry.latestStartedAt, now) === eraId);
+        if (!eraGroup.length) continue;
         desired.push(eraNodes.get(eraId));
-        for (const thread of group) {
-          seenIds.add(thread.id);
-          const node = ensureItemNode(thread.id);
-          updateItemNode(node, thread, { ...ctx, now });
-          desired.push(node);
+        for (const entry of eraGroup) {
+          if (entry.type === 'session') {
+            seenSessionKeys.add(entry.key);
+            const node = ensureSessionNode(entry.key);
+            updateSessionNode(node, entry, renderCtx);
+            desired.push(node);
+          } else {
+            const node = ensureItemNode(entry.thread.id);
+            updateItemNode(node, entry.thread, renderCtx, { leaf: true });
+            desired.push(node);
+          }
         }
       }
       if (nextCursor) {
@@ -363,6 +622,12 @@ export function createThreadList({
       if (!seenIds.has(id)) {
         node.remove();
         itemNodes.delete(id);
+      }
+    }
+    for (const [key, node] of sessionNodes) {
+      if (!seenSessionKeys.has(key)) {
+        node.remove();
+        sessionNodes.delete(key);
       }
     }
 
@@ -430,10 +695,23 @@ export function createThreadList({
     tick(ctx) {
       if (ctx.mode === 'files') return;
       const now = Date.now();
+      let anyLive = false;
       for (const [id, node] of itemNodes) {
         const thread = ctx.threads.get(id);
         if (thread && isThreadRunning(thread)) {
-          updateItemNode(node, thread, { ...ctx, now });
+          anyLive = true;
+          updateItemNode(node, thread, { ...ctx, now }, { leaf: node.classList.contains('session-leaf') });
+        }
+      }
+      if (anyLive && sessionNodes.size > 0) {
+        for (const [key, sNode] of sessionNodes) {
+          if (sNode.dataset.status === 'running' || sNode.dataset.status === 'waiting') {
+            const groupThreads = [...ctx.threads.values()].filter(t => t.conversationKey === key && t.kind !== 'conversation');
+            const liveThread = groupThreads.find(isThreadRunning);
+            if (liveThread) {
+              setText(sNode.querySelector('.session-row .row-time'), threadRowTime(liveThread, now));
+            }
+          }
         }
       }
     },
